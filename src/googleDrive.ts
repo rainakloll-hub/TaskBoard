@@ -3,7 +3,6 @@ import {
   getAuth,
   GoogleAuthProvider,
   onAuthStateChanged,
-  signInWithCredential,
   signInWithPopup,
   User,
 } from 'firebase/auth';
@@ -13,7 +12,6 @@ import { parseProjectFromJsonText, Project } from './projectStorage';
 
 export const DRIVE_FILE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
 export const SCOPES = [DRIVE_FILE_SCOPE];
-const OAUTH_IDENTITY_SCOPES = ['openid', 'email', 'profile', ...SCOPES];
 const GIS_SCRIPT_SRC = 'https://accounts.google.com/gsi/client';
 
 export type DriveAuthUser = Pick<User, 'uid' | 'email' | 'displayName' | 'photoURL'>;
@@ -34,13 +32,17 @@ interface GisErrorResponse {
 }
 
 interface GisTokenClient {
-  requestAccessToken: (overrideConfig?: { prompt?: string }) => void;
+  requestAccessToken: (overrideConfig?: {
+    prompt?: string;
+    include_granted_scopes?: boolean;
+  }) => void;
 }
 
 interface GoogleIdentityOAuth2 {
   initTokenClient: (config: {
     client_id: string;
     scope: string;
+    include_granted_scopes?: boolean;
     prompt?: string;
     callback: (response: GisTokenResponse) => void;
     error_callback?: (error: GisErrorResponse) => void;
@@ -70,6 +72,7 @@ let isSigningIn = false;
 let cachedAccessToken: string | null = null;
 let cachedFallbackUser: DriveAuthUser | null = null;
 let gisLoadPromise: Promise<GoogleIdentityOAuth2 | null> | null = null;
+let forceConsentPrompt = false;
 
 export class GoogleSignInError extends Error {
   code: string;
@@ -204,6 +207,10 @@ export const initDriveAuth = (
   }
 
   return onAuthStateChanged(auth, (user) => {
+    if (cachedAccessToken && cachedFallbackUser) {
+      onAuthState(cachedFallbackUser, true);
+      return;
+    }
     if (user) {
       if (cachedAccessToken) {
         onAuthState(user, true);
@@ -212,8 +219,6 @@ export const initDriveAuth = (
         cachedFallbackUser = null;
         onAuthState(user, false);
       }
-    } else if (cachedAccessToken && cachedFallbackUser) {
-      onAuthState(cachedFallbackUser, true);
     } else if (!isSigningIn) {
       cachedAccessToken = null;
       cachedFallbackUser = null;
@@ -222,29 +227,53 @@ export const initDriveAuth = (
   });
 };
 
-const fetchGoogleUserProfile = async (accessToken: string): Promise<DriveAuthUser> => {
-  const response = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-    },
-  });
+const fetchGoogleDriveUserProfile = async (accessToken: string): Promise<DriveAuthUser> => {
+  const response = await fetch(
+    'https://www.googleapis.com/drive/v3/about?fields=user(displayName,emailAddress,photoLink,permissionId)',
+    {
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+      },
+    }
+  );
+
   if (!response.ok) {
+    let detail = '';
+    try {
+      const errJson = await response.json();
+      detail = errJson?.error?.message || '';
+    } catch {
+      detail = response.statusText;
+    }
+
+    if (response.status === 401 || response.status === 403) {
+      cachedAccessToken = null;
+      throw new GoogleSignInError(
+        'auth/drive-api-unavailable',
+        detail || `Google Drive API отклонил доступ (HTTP ${response.status}).`
+      );
+    }
+
     throw new GoogleSignInError(
       'auth/userinfo-failed',
-      `Не удалось получить профиль пользователя Google (HTTP ${response.status}).`
+      detail || `Не удалось проверить доступ к Google Диску (HTTP ${response.status}).`
     );
   }
+
   const data = (await response.json()) as {
-    sub?: string;
-    email?: string;
-    name?: string;
-    picture?: string;
+    user?: {
+      displayName?: string;
+      emailAddress?: string;
+      photoLink?: string;
+      permissionId?: string;
+    };
   };
+
   return {
-    uid: data.sub || 'google-user',
-    email: data.email ?? null,
-    displayName: data.name ?? null,
-    photoURL: data.picture ?? null,
+    uid: data.user?.permissionId || data.user?.emailAddress || 'google-drive-user',
+    email: data.user?.emailAddress ?? null,
+    displayName: data.user?.displayName ?? null,
+    photoURL: data.user?.photoLink ?? null,
   };
 };
 
@@ -252,27 +281,12 @@ const finalizeAccessTokenSignIn = async (
   accessToken: string
 ): Promise<{ user: DriveAuthUser; accessToken: string }> => {
   cachedAccessToken = accessToken;
-
-  try {
-    const credential = GoogleAuthProvider.credential(null, accessToken);
-    const credentialResult = await signInWithCredential(auth, credential);
-    cachedFallbackUser = null;
-    return {
-      user: credentialResult.user,
-      accessToken,
-    };
-  } catch (firebaseCredError) {
-    console.warn(
-      '[GoogleDriveAuth] signInWithCredential fallback to Google userinfo:',
-      firebaseCredError
-    );
-    const profile = await fetchGoogleUserProfile(accessToken);
-    cachedFallbackUser = profile;
-    return {
-      user: profile,
-      accessToken,
-    };
-  }
+  const profile = await fetchGoogleDriveUserProfile(accessToken);
+  cachedFallbackUser = profile;
+  return {
+    user: profile,
+    accessToken,
+  };
 };
 
 const hasGrantedDriveScope = (
@@ -306,10 +320,12 @@ const requestTokenViaGis = (
     };
 
     try {
+      const promptMode = forceConsentPrompt ? 'consent' : 'select_account';
       const tokenClient = oauth2.initTokenClient({
         client_id: clientId,
-        scope: OAUTH_IDENTITY_SCOPES.join(' '),
-        prompt: 'select_account',
+        scope: SCOPES.join(' '),
+        include_granted_scopes: false,
+        prompt: promptMode,
         callback: (response: GisTokenResponse) => {
           if (response.error) {
             const mappedCode =
@@ -338,6 +354,14 @@ const requestTokenViaGis = (
           }
 
           if (!hasGrantedDriveScope(oauth2, response)) {
+            forceConsentPrompt = true;
+            if (typeof oauth2.revoke === 'function') {
+              try {
+                oauth2.revoke(response.access_token);
+              } catch {
+                // Ignore token revoke failure
+              }
+            }
             settleReject(
               new GoogleSignInError(
                 'auth/insufficient-scopes',
@@ -348,6 +372,7 @@ const requestTokenViaGis = (
             return;
           }
 
+          forceConsentPrompt = false;
           settleResolve(response.access_token);
         },
         error_callback: (err: GisErrorResponse) => {
@@ -382,7 +407,10 @@ const requestTokenViaGis = (
         },
       });
 
-      tokenClient.requestAccessToken({ prompt: 'select_account' });
+      tokenClient.requestAccessToken({
+        prompt: promptMode,
+        include_granted_scopes: false,
+      });
     } catch (err) {
       settleReject(
         err instanceof Error
@@ -425,7 +453,7 @@ export const signInWithGoogleDrive = async (): Promise<{
 
       const desktopResult = await desktopBridge.signInWithGoogle({
         oAuthClientId: clientId,
-        scopes: OAUTH_IDENTITY_SCOPES,
+        scopes: SCOPES,
       });
 
       if (!desktopResult.ok || !desktopResult.accessToken) {
@@ -617,6 +645,14 @@ export const formatGoogleSignInError = (error: unknown): FormattedGoogleSignInEr
         rawMessage,
         isCancellation: false,
         userMessage: `${rawMessage} (${rawCode})`,
+      };
+
+    case 'auth/drive-api-unavailable':
+      return {
+        code: rawCode,
+        rawMessage,
+        isCancellation: false,
+        userMessage: `Ошибка доступа к Google Drive API: ${rawMessage}`,
       };
 
     default:

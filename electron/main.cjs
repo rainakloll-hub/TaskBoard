@@ -211,6 +211,7 @@ function buildLoopbackAuthHtml({ clientId, scopes, nonce, port }) {
     const cancelBtn = document.getElementById('cancelBtn');
     let tokenClient = null;
     let finished = false;
+    let forceConsent = false;
 
     function showStatus(kind, text) {
       statusEl.className = 'status ' + kind;
@@ -237,6 +238,7 @@ function buildLoopbackAuthHtml({ clientId, scopes, nonce, port }) {
       tokenClient = window.google.accounts.oauth2.initTokenClient({
         client_id: CFG.clientId,
         scope: CFG.scope,
+        include_granted_scopes: false,
         prompt: 'select_account',
         callback: async (resp) => {
           if (resp && resp.error) {
@@ -257,11 +259,15 @@ function buildLoopbackAuthHtml({ clientId, scopes, nonce, port }) {
               : String(resp.scope || '').split(/\\s+/).includes(CFG.driveScope));
 
           if (!granted) {
+            forceConsent = true;
+            if (resp && resp.access_token && window.google.accounts.oauth2.revoke) {
+              try { window.google.accounts.oauth2.revoke(resp.access_token); } catch (e) {}
+            }
             loginBtn.disabled = false;
             btnText.textContent = 'Продолжить через Google';
             showStatus(
               'error',
-              'Для синхронизации необходимо отметить доступ к файлам Google Диска (drive.file). Попробуйте ещё раз.'
+              'Для синхронизации необходимо разрешить доступ к файлам Google Диска (drive.file). Нажмите кнопку ещё раз и подтвердите разрешение.'
             );
             return;
           }
@@ -302,7 +308,10 @@ function buildLoopbackAuthHtml({ clientId, scopes, nonce, port }) {
       statusEl.className = 'status';
       loginBtn.disabled = true;
       btnText.textContent = 'Ожидание ответа Google…';
-      tokenClient.requestAccessToken({ prompt: 'select_account' });
+      tokenClient.requestAccessToken({
+        prompt: forceConsent ? 'consent' : 'select_account',
+        include_granted_scopes: false,
+      });
     });
 
     cancelBtn.addEventListener('click', async () => {
@@ -940,9 +949,6 @@ function registerIpcHandlers() {
     const rawScopes = Array.isArray(payload?.scopes) ? payload.scopes : [];
     const scopes = Array.from(
       new Set([
-        'openid',
-        'email',
-        'profile',
         DRIVE_FILE_SCOPE,
         ...rawScopes.filter((s) => typeof s === 'string' && s.trim()),
       ])
