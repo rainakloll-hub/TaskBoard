@@ -1,0 +1,2938 @@
+import React, {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import type { User } from 'firebase/auth';
+import {
+  ArrowDown,
+  Check,
+  ChevronDown,
+  Cloud,
+  Download,
+  FolderKanban,
+  HardDriveDownload,
+  ImagePlus,
+  Loader2,
+  LogOut,
+  MousePointer2,
+  Paintbrush,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Pencil,
+  Plus,
+  Redo2,
+  RefreshCw,
+  Save,
+  Trash2,
+  Type,
+  Undo2,
+  Upload,
+  X,
+} from 'lucide-react';
+import {
+  downloadDriveProject,
+  DriveApiError,
+  DriveProjectFile,
+  getDriveAccessToken,
+  initDriveAuth,
+  listDriveProjects,
+  signInWithGoogleDrive,
+  signOutGoogleDrive,
+  uploadProjectJsonToDrive,
+} from './googleDrive';
+import {
+  BoardCanvas,
+  BrushConfig,
+  BrushControlsBar,
+  BrushSettingsByType,
+  BrushType,
+  DEFAULT_BRUSH_SETTINGS,
+  StrokeItem,
+} from './BoardCanvas';
+import {
+  createPlacedImageItem,
+  extractImageFilesFromClipboard,
+  extractImageFilesFromFileList,
+  ImageItem,
+  loadImageAssetFromFile,
+} from './BoardImages';
+import {
+  createTextItemAtPoint,
+  DEFAULT_TEXT_STYLE,
+  extractTextStyle,
+  TextControlsBar,
+  TextItem,
+  TextStyle,
+} from './BoardTexts';
+import {
+  Board,
+  BoardData,
+  buildProjectFileName,
+  createBoard,
+  createId,
+  createProject,
+  deleteProjectFromIndexedDb,
+  exportProjectToLocalFile,
+  formatBoardCount,
+  formatProjectUpdatedAt,
+  isProjectJsonFile,
+  loadWorkspaceFromIndexedDb,
+  parseProjectFromJsonText,
+  Project,
+  saveActiveProjectIdToIndexedDb,
+  SaveFileHandleLike,
+  saveWorkspaceMetaAndProjects,
+  serializeProjectToJson,
+  WorkspaceState,
+} from './projectStorage';
+import { ProjectsModal, ProjectSyncStatus } from './ProjectsModal';
+import { OfflineIndicator, PWAInstallButton } from './PwaInstall';
+
+export type { Board, BoardData, ImageItem, Project, StrokeItem, TextItem };
+
+interface ToastMessage {
+  id: string;
+  text: string;
+  tone: 'neutral' | 'success' | 'error';
+  linkUrl?: string;
+  linkLabel?: string;
+}
+
+type ActiveTool = 'cursor' | 'brush' | 'text';
+
+interface BoardSnapshot {
+  strokes: StrokeItem[];
+  images: ImageItem[];
+  texts: TextItem[];
+}
+
+interface BoardHistory {
+  past: BoardSnapshot[];
+  future: BoardSnapshot[];
+}
+
+const SHEET_GROW_STEP = 800;
+const AUTO_EXPAND_THRESHOLD = 180;
+const MAX_HISTORY_STEPS = 100;
+const AUTOSAVE_DEBOUNCE_MS = 450;
+
+const createBootstrapWorkspace = (): WorkspaceState => {
+  const initialProject = createProject('Новый проект');
+  return { projects: [initialProject], activeProjectId: initialProject.id };
+};
+
+/* ───────────────────────── Main Application ───────────────────────── */
+
+export default function App() {
+  const [workspace, setWorkspace] = useState<WorkspaceState>(createBootstrapWorkspace);
+  const [isHydrated, setIsHydrated] = useState(false);
+  const [isSavingProject, setIsSavingProject] = useState(false);
+  const [justSavedProject, setJustSavedProject] = useState(false);
+  const [projectsModalOpen, setProjectsModalOpen] = useState(false);
+  const [projectsModalTab, setProjectsModalTab] = useState<'local' | 'drive'>('local');
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [activeTool, setActiveTool] = useState<ActiveTool>('cursor');
+
+  // Brush tool state
+  const [brushType, setBrushType] = useState<BrushType>('pen');
+  const [brushSettings, setBrushSettings] = useState<BrushSettingsByType>(DEFAULT_BRUSH_SETTINGS);
+  const [brushBarCollapsed, setBrushBarCollapsed] = useState(false);
+
+  // Image & text selection + sheet drag-and-drop state
+  const [selectedImageId, setSelectedImageId] = useState<string | null>(null);
+  const [selectedTextId, setSelectedTextId] = useState<string | null>(null);
+  const [editingTextId, setEditingTextId] = useState<string | null>(null);
+  const [defaultTextStyle, setDefaultTextStyle] = useState<TextStyle>(DEFAULT_TEXT_STYLE);
+  const [isDragOverSheet, setIsDragOverSheet] = useState(false);
+
+  // Per-board Undo / Redo history
+  const [boardHistories, setBoardHistories] = useState<Record<string, BoardHistory>>({});
+
+  // Menus & inline editing state
+  const [projectMenuOpen, setProjectMenuOpen] = useState(false);
+  const [editingBoardId, setEditingBoardId] = useState<string | null>(null);
+  const [editingBoardName, setEditingBoardName] = useState('');
+  const [editingTopBoard, setEditingTopBoard] = useState(false);
+  const [editingProjectId, setEditingProjectId] = useState<string | null>(null);
+  const [editingProjectName, setEditingProjectName] = useState('');
+  const [confirmDeleteBoardId, setConfirmDeleteBoardId] = useState<string | null>(null);
+  const [projectToDelete, setProjectToDelete] = useState<Project | null>(null);
+
+  // Google Drive state
+  const [googleUser, setGoogleUser] = useState<User | null>(null);
+  const [hasDriveToken, setHasDriveToken] = useState(false);
+  const [isSigningInDrive, setIsSigningInDrive] = useState(false);
+  const [isUploadingDrive, setIsUploadingDrive] = useState(false);
+  const [driveModalMode, setDriveModalMode] = useState<'none' | 'auth' | 'overwrite'>('none');
+  const [driveFiles, setDriveFiles] = useState<DriveProjectFile[]>([]);
+  const [isLoadingDriveFiles, setIsLoadingDriveFiles] = useState(false);
+  const [driveFilesError, setDriveFilesError] = useState<string | null>(null);
+  const [openingDriveFileId, setOpeningDriveFileId] = useState<string | null>(null);
+  const [driveConflict, setDriveConflict] = useState<{
+    downloaded: Project;
+    existing: Project;
+  } | null>(null);
+
+  // Notifications
+  const [toast, setToast] = useState<ToastMessage | null>(null);
+
+  // Refs
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const projectMenuRef = useRef<HTMLDivElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
+  const dragDepthRef = useRef<number>(0);
+  const storageWarningShownRef = useRef<boolean>(false);
+  const boardScrollPositionsRef = useRef<Record<string, number>>({});
+  const lastAutoExpandAtRef = useRef<number>(0);
+  const toastTimerRef = useRef<number | null>(null);
+  const savedIndicatorTimerRef = useRef<number | null>(null);
+  const autosaveTimerRef = useRef<number | null>(null);
+  const lastSavedProjectsRef = useRef<Map<string, Project>>(new Map());
+  const lastSavedActiveIdRef = useRef<string | null>(null);
+  const savedFileHandlesRef = useRef<Record<string, SaveFileHandleLike>>({});
+  const pendingDriveActionRef = useRef<'none' | 'sync'>('none');
+  const workspaceRef = useRef<WorkspaceState>(workspace);
+  workspaceRef.current = workspace;
+  const isHydratedRef = useRef<boolean>(isHydrated);
+  isHydratedRef.current = isHydrated;
+  const boardHistoriesRef = useRef<Record<string, BoardHistory>>(boardHistories);
+  boardHistoriesRef.current = boardHistories;
+  const selectedImageIdRef = useRef<string | null>(selectedImageId);
+  selectedImageIdRef.current = selectedImageId;
+  const selectedTextIdRef = useRef<string | null>(selectedTextId);
+  selectedTextIdRef.current = selectedTextId;
+  const editingTextIdRef = useRef<string | null>(editingTextId);
+  editingTextIdRef.current = editingTextId;
+  const activeToolRef = useRef<ActiveTool>(activeTool);
+  activeToolRef.current = activeTool;
+
+  const activeProject = useMemo(
+    () =>
+      workspace.projects.find((p) => p.id === workspace.activeProjectId) ??
+      workspace.projects[0],
+    [workspace]
+  );
+
+  const activeBoard = useMemo(
+    () =>
+      activeProject.boards.find((b) => b.id === activeProject.activeBoardId) ??
+      activeProject.boards[0],
+    [activeProject]
+  );
+
+  const activeProjectSyncStatus: ProjectSyncStatus = useMemo(() => {
+    if (isUploadingDrive) return 'saving';
+    if (
+      activeProject.driveFileId &&
+      activeProject.driveSyncedUpdatedAt &&
+      activeProject.driveSyncedUpdatedAt === activeProject.updatedAt
+    ) {
+      return 'synced';
+    }
+    return 'unsynced';
+  }, [
+    activeProject.driveFileId,
+    activeProject.driveSyncedUpdatedAt,
+    activeProject.updatedAt,
+    isUploadingDrive,
+  ]);
+
+  const showToast = useCallback(
+    (
+      text: string,
+      tone: ToastMessage['tone'] = 'neutral',
+      link?: { url: string; label: string }
+    ) => {
+      if (toastTimerRef.current) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+      setToast({
+        id: createId('toast'),
+        text,
+        tone,
+        linkUrl: link?.url,
+        linkLabel: link?.label,
+      });
+      toastTimerRef.current = window.setTimeout(() => {
+        setToast(null);
+      }, 4500);
+    },
+    []
+  );
+
+  const flushDirtyProjectsToIndexedDb = useCallback(
+    async (state: WorkspaceState): Promise<boolean> => {
+      const dirtyProjects: Project[] = [];
+      for (const project of state.projects) {
+        if (lastSavedProjectsRef.current.get(project.id) !== project) {
+          dirtyProjects.push(project);
+        }
+      }
+      const activeIdChanged = lastSavedActiveIdRef.current !== state.activeProjectId;
+
+      if (dirtyProjects.length === 0 && !activeIdChanged) {
+        return true;
+      }
+
+      try {
+        if (dirtyProjects.length > 0) {
+          await saveWorkspaceMetaAndProjects(
+            dirtyProjects,
+            activeIdChanged ? state.activeProjectId : undefined
+          );
+          for (const project of dirtyProjects) {
+            lastSavedProjectsRef.current.set(project.id, project);
+          }
+          if (activeIdChanged) {
+            lastSavedActiveIdRef.current = state.activeProjectId;
+          }
+        } else if (activeIdChanged) {
+          await saveActiveProjectIdToIndexedDb(state.activeProjectId);
+          lastSavedActiveIdRef.current = state.activeProjectId;
+        }
+        storageWarningShownRef.current = false;
+        return true;
+      } catch {
+        if (!storageWarningShownRef.current) {
+          storageWarningShownRef.current = true;
+          showToast(
+            'Не удалось сохранить изменения в IndexedDB. Экспортируйте проект в .board.json.',
+            'error'
+          );
+        }
+        return false;
+      }
+    },
+    [showToast]
+  );
+
+  // Hydrate all projects from IndexedDB on startup (with automatic localStorage migration)
+  useEffect(() => {
+    let cancelled = false;
+
+    void (async () => {
+      const result = await loadWorkspaceFromIndexedDb();
+      if (cancelled) return;
+
+      const snapshotMap = new Map<string, Project>();
+      for (const project of result.workspace.projects) {
+        snapshotMap.set(project.id, project);
+      }
+      lastSavedProjectsRef.current = snapshotMap;
+      lastSavedActiveIdRef.current = result.workspace.activeProjectId;
+
+      workspaceRef.current = result.workspace;
+      setWorkspace(result.workspace);
+      isHydratedRef.current = true;
+      setIsHydrated(true);
+
+      if (result.storageUnavailable) {
+        showToast(
+          'IndexedDB недоступна в этом режиме браузера. Используйте экспорт в .board.json.',
+          'error'
+        );
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [showToast]);
+
+  // Debounced autosave to IndexedDB whenever projects or active project change
+  useEffect(() => {
+    if (!isHydrated) return;
+
+    if (autosaveTimerRef.current) {
+      window.clearTimeout(autosaveTimerRef.current);
+    }
+
+    autosaveTimerRef.current = window.setTimeout(() => {
+      autosaveTimerRef.current = null;
+      void flushDirtyProjectsToIndexedDb(workspaceRef.current);
+    }, AUTOSAVE_DEBOUNCE_MS);
+
+    return () => {
+      if (autosaveTimerRef.current) {
+        window.clearTimeout(autosaveTimerRef.current);
+        autosaveTimerRef.current = null;
+      }
+    };
+  }, [workspace, isHydrated, flushDirtyProjectsToIndexedDb]);
+
+  // Best-effort flush on tab hide / page unload so recent edits are persisted
+  useEffect(() => {
+    const flushNow = () => {
+      if (!isHydratedRef.current) return;
+      if (autosaveTimerRef.current) {
+        window.clearTimeout(autosaveTimerRef.current);
+        autosaveTimerRef.current = null;
+      }
+      void flushDirtyProjectsToIndexedDb(workspaceRef.current);
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        flushNow();
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('pagehide', flushNow);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('pagehide', flushNow);
+    };
+  }, [flushDirtyProjectsToIndexedDb]);
+
+  const handleManualSaveProject = useCallback(async () => {
+    if (!isHydratedRef.current) return;
+
+    if (autosaveTimerRef.current) {
+      window.clearTimeout(autosaveTimerRef.current);
+      autosaveTimerRef.current = null;
+    }
+
+    const current = workspaceRef.current;
+    const currentActive =
+      current.projects.find((p) => p.id === current.activeProjectId) ?? current.projects[0];
+    if (!currentActive) return;
+
+    const now = new Date().toISOString();
+    const keepSyncedTimestamp =
+      Boolean(currentActive.driveFileId) &&
+      Boolean(currentActive.driveSyncedUpdatedAt) &&
+      currentActive.driveSyncedUpdatedAt === currentActive.updatedAt;
+    const updatedActive: Project = {
+      ...currentActive,
+      updatedAt: now,
+      driveSyncedUpdatedAt: keepSyncedTimestamp ? now : currentActive.driveSyncedUpdatedAt,
+    };
+    const nextWorkspace: WorkspaceState = {
+      ...current,
+      projects: current.projects.map((p) => (p.id === updatedActive.id ? updatedActive : p)),
+    };
+
+    workspaceRef.current = nextWorkspace;
+    setWorkspace(nextWorkspace);
+    setIsSavingProject(true);
+
+    try {
+      await saveWorkspaceMetaAndProjects([updatedActive], updatedActive.id);
+      lastSavedProjectsRef.current.set(updatedActive.id, updatedActive);
+      lastSavedActiveIdRef.current = updatedActive.id;
+      storageWarningShownRef.current = false;
+
+      if (savedIndicatorTimerRef.current) {
+        window.clearTimeout(savedIndicatorTimerRef.current);
+      }
+      setJustSavedProject(true);
+      savedIndicatorTimerRef.current = window.setTimeout(() => {
+        setJustSavedProject(false);
+      }, 1600);
+
+      showToast(`Проект «${updatedActive.name}» сохранён`, 'success');
+    } catch {
+      showToast(
+        'Не удалось сохранить проект в IndexedDB. Попробуйте экспорт в .board.json.',
+        'error'
+      );
+    } finally {
+      setIsSavingProject(false);
+    }
+  }, [showToast]);
+
+  // Initialize Google Drive Firebase auth listener
+  useEffect(() => {
+    const unsubscribe = initDriveAuth((user, hasToken) => {
+      setGoogleUser(user);
+      setHasDriveToken(hasToken);
+    });
+    return () => unsubscribe();
+  }, []);
+
+  // Close project dropdown on outside click or Escape
+  useEffect(() => {
+    if (!projectMenuOpen) return;
+    const handlePointerDown = (event: MouseEvent) => {
+      if (projectMenuRef.current && !projectMenuRef.current.contains(event.target as Node)) {
+        setProjectMenuOpen(false);
+        setEditingProjectId(null);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setProjectMenuOpen(false);
+        setEditingProjectId(null);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [projectMenuOpen]);
+
+  // Restore scroll position and reset image selection when switching boards
+  useLayoutEffect(() => {
+    const container = scrollContainerRef.current;
+    if (!container) return;
+    const saved = boardScrollPositionsRef.current[activeBoard.id] ?? 0;
+    container.scrollTop = saved;
+  }, [activeBoard.id]);
+
+  useEffect(() => {
+    setSelectedImageId(null);
+    const prevTextId = selectedTextIdRef.current;
+    if (prevTextId) {
+      const currentWorkspace = workspaceRef.current;
+      for (const project of currentWorkspace.projects) {
+        for (const board of project.boards) {
+          const text = board.data.texts.find((t) => t.id === prevTextId);
+          if (text && text.content.trim().length === 0) {
+            const nextWorkspace: WorkspaceState = {
+              ...currentWorkspace,
+              projects: currentWorkspace.projects.map((p) =>
+                p.id === project.id
+                  ? {
+                      ...p,
+                      boards: p.boards.map((b) =>
+                        b.id === board.id
+                          ? {
+                              ...b,
+                              data: {
+                                ...b.data,
+                                texts: b.data.texts.filter((t) => t.id !== prevTextId),
+                              },
+                            }
+                          : b
+                      ),
+                    }
+                  : p
+              ),
+            };
+            workspaceRef.current = nextWorkspace;
+            setWorkspace(nextWorkspace);
+            break;
+          }
+        }
+      }
+    }
+    setSelectedTextId(null);
+    setEditingTextId(null);
+  }, [activeBoard.id]);
+
+  useEffect(() => {
+    if (activeTool !== 'cursor') {
+      setSelectedImageId(null);
+    }
+    if (activeTool === 'brush') {
+      const prevTextId = selectedTextIdRef.current;
+      if (prevTextId) {
+        const currentWorkspace = workspaceRef.current;
+        for (const project of currentWorkspace.projects) {
+          for (const board of project.boards) {
+            const text = board.data.texts.find((t) => t.id === prevTextId);
+            if (text && text.content.trim().length === 0) {
+              const nextWorkspace: WorkspaceState = {
+                ...currentWorkspace,
+                projects: currentWorkspace.projects.map((p) =>
+                  p.id === project.id
+                    ? {
+                        ...p,
+                        boards: p.boards.map((b) =>
+                          b.id === board.id
+                            ? {
+                                ...b,
+                                data: {
+                                  ...b.data,
+                                  texts: b.data.texts.filter((t) => t.id !== prevTextId),
+                                },
+                              }
+                            : b
+                        ),
+                      }
+                    : p
+                ),
+              };
+              workspaceRef.current = nextWorkspace;
+              setWorkspace(nextWorkspace);
+              break;
+            }
+          }
+        }
+      }
+      setSelectedTextId(null);
+      setEditingTextId(null);
+    }
+  }, [activeTool]);
+
+  /* ───────────────────────── Drawing, Brush & Per-Board Undo/Redo ───────────────────────── */
+
+  const activeBrushConfig = brushSettings[brushType];
+  const activeBoardHistory = boardHistories[activeBoard.id];
+  const canUndo = Boolean(activeBoardHistory && activeBoardHistory.past.length > 0);
+  const canRedo = Boolean(activeBoardHistory && activeBoardHistory.future.length > 0);
+
+  const handleUpdateBrushConfig = useCallback(
+    (patch: Partial<BrushConfig>) => {
+      setBrushSettings((prev) => ({
+        ...prev,
+        [brushType]: {
+          ...prev[brushType],
+          ...patch,
+        },
+      }));
+    },
+    [brushType]
+  );
+
+  const applyBoardSnapshotSync = useCallback(
+    (
+      projectId: string,
+      boardId: string,
+      snapshot: BoardSnapshot,
+      minSheetHeight?: number
+    ) => {
+      const currentWorkspace = workspaceRef.current;
+      const now = new Date().toISOString();
+      const nextWorkspace: WorkspaceState = {
+        ...currentWorkspace,
+        projects: currentWorkspace.projects.map((p) =>
+          p.id === projectId
+            ? {
+                ...p,
+                updatedAt: now,
+                boards: p.boards.map((b) =>
+                  b.id === boardId
+                    ? {
+                        ...b,
+                        sheetHeight:
+                          typeof minSheetHeight === 'number' && minSheetHeight > b.sheetHeight
+                            ? Math.ceil(minSheetHeight / 100) * 100
+                            : b.sheetHeight,
+                        data: {
+                          ...b.data,
+                          strokes: snapshot.strokes,
+                          images: snapshot.images,
+                          texts: snapshot.texts,
+                        },
+                      }
+                    : b
+                ),
+              }
+            : p
+        ),
+      };
+      workspaceRef.current = nextWorkspace;
+      setWorkspace(nextWorkspace);
+    },
+    []
+  );
+
+  const commitBoardMutation = useCallback(
+    (
+      targetProjectId: string,
+      targetBoardId: string,
+      buildNext: (
+        board: Board
+      ) => {
+        strokes?: StrokeItem[];
+        images?: ImageItem[];
+        texts?: TextItem[];
+        minSheetHeight?: number;
+      } | null
+    ) => {
+      const currentWorkspace = workspaceRef.current;
+      const project = currentWorkspace.projects.find((p) => p.id === targetProjectId);
+      const board = project?.boards.find((b) => b.id === targetBoardId);
+      if (!project || !board) return false;
+
+      const result = buildNext(board);
+      if (!result) return false;
+
+      const prevSnapshot: BoardSnapshot = {
+        strokes: board.data.strokes,
+        images: board.data.images,
+        texts: board.data.texts,
+      };
+      const nextSnapshot: BoardSnapshot = {
+        strokes: result.strokes ?? board.data.strokes,
+        images: result.images ?? board.data.images,
+        texts: result.texts ?? board.data.texts,
+      };
+
+      const prevHistories = boardHistoriesRef.current;
+      const currentEntry = prevHistories[board.id] ?? { past: [], future: [] };
+      const nextPast = [...currentEntry.past, prevSnapshot].slice(-MAX_HISTORY_STEPS);
+
+      const nextHistories: Record<string, BoardHistory> = {
+        ...prevHistories,
+        [board.id]: {
+          past: nextPast,
+          future: [],
+        },
+      };
+      boardHistoriesRef.current = nextHistories;
+      setBoardHistories(nextHistories);
+      applyBoardSnapshotSync(project.id, board.id, nextSnapshot, result.minSheetHeight);
+      return true;
+    },
+    [applyBoardSnapshotSync]
+  );
+
+  const getActiveIds = useCallback(() => {
+    const currentWorkspace = workspaceRef.current;
+    const project =
+      currentWorkspace.projects.find((p) => p.id === currentWorkspace.activeProjectId) ??
+      currentWorkspace.projects[0];
+    const board =
+      project.boards.find((b) => b.id === project.activeBoardId) ?? project.boards[0];
+    return { project, board };
+  }, []);
+
+  const handleCommitStroke = useCallback(
+    (stroke: StrokeItem) => {
+      const { project, board } = getActiveIds();
+      commitBoardMutation(project.id, board.id, (b) => ({
+        strokes: [...b.data.strokes, stroke],
+      }));
+    },
+    [commitBoardMutation, getActiveIds]
+  );
+
+  const handleCommitImageTransform = useCallback(
+    (
+      imageId: string,
+      nextRect: { x: number; y: number; width: number; height: number }
+    ) => {
+      const { project, board } = getActiveIds();
+      commitBoardMutation(project.id, board.id, (b) => {
+        const existing = b.data.images.find((img) => img.id === imageId);
+        if (!existing) return null;
+        if (
+          existing.x === nextRect.x &&
+          existing.y === nextRect.y &&
+          existing.width === nextRect.width &&
+          existing.height === nextRect.height
+        ) {
+          return null;
+        }
+        return {
+          images: b.data.images.map((img) =>
+            img.id === imageId ? { ...img, ...nextRect } : img
+          ),
+          minSheetHeight: nextRect.y + nextRect.height + 160,
+        };
+      });
+    },
+    [commitBoardMutation, getActiveIds]
+  );
+
+  const handleDeleteImage = useCallback(
+    (imageId: string) => {
+      const { project, board } = getActiveIds();
+      const deleted = commitBoardMutation(project.id, board.id, (b) => {
+        if (!b.data.images.some((img) => img.id === imageId)) return null;
+        return {
+          images: b.data.images.filter((img) => img.id !== imageId),
+        };
+      });
+      if (deleted && selectedImageIdRef.current === imageId) {
+        setSelectedImageId(null);
+      }
+    },
+    [commitBoardMutation, getActiveIds]
+  );
+
+  const handleMoveImageLayer = useCallback(
+    (imageId: string, direction: 'forward' | 'backward') => {
+      const { project, board } = getActiveIds();
+      commitBoardMutation(project.id, board.id, (b) => {
+        const idx = b.data.images.findIndex((img) => img.id === imageId);
+        if (idx < 0) return null;
+        const targetIdx = direction === 'forward' ? idx + 1 : idx - 1;
+        if (targetIdx < 0 || targetIdx >= b.data.images.length) return null;
+        const nextImages = [...b.data.images];
+        const [moved] = nextImages.splice(idx, 1);
+        nextImages.splice(targetIdx, 0, moved);
+        return { images: nextImages };
+      });
+    },
+    [commitBoardMutation, getActiveIds]
+  );
+
+  const findBoardOwningText = useCallback((textId: string) => {
+    const currentWorkspace = workspaceRef.current;
+    for (const project of currentWorkspace.projects) {
+      for (const board of project.boards) {
+        const text = board.data.texts.find((t) => t.id === textId);
+        if (text) return { project, board, text };
+      }
+    }
+    return null;
+  }, []);
+
+  const pruneTextIfEmpty = useCallback(
+    (textId: string) => {
+      const owner = findBoardOwningText(textId);
+      if (!owner || owner.text.content.trim().length > 0) return;
+      const { project, board } = owner;
+      applyBoardSnapshotSync(project.id, board.id, {
+        strokes: board.data.strokes,
+        images: board.data.images,
+        texts: board.data.texts.filter((t) => t.id !== textId),
+      });
+    },
+    [applyBoardSnapshotSync, findBoardOwningText]
+  );
+
+  const handleSelectText = useCallback(
+    (textId: string | null) => {
+      const prevId = selectedTextIdRef.current;
+      if (prevId && prevId !== textId) {
+        pruneTextIfEmpty(prevId);
+      }
+      setSelectedTextId(textId);
+      if (textId !== editingTextIdRef.current) {
+        setEditingTextId(null);
+      }
+      if (textId !== null) {
+        setSelectedImageId(null);
+        const owner = findBoardOwningText(textId);
+        if (owner) {
+          setDefaultTextStyle(extractTextStyle(owner.text));
+        }
+      }
+    },
+    [findBoardOwningText, pruneTextIfEmpty]
+  );
+
+  const handleSelectImage = useCallback(
+    (imageId: string | null) => {
+      if (imageId !== null && selectedTextIdRef.current !== null) {
+        handleSelectText(null);
+      }
+      setSelectedImageId(imageId);
+    },
+    [handleSelectText]
+  );
+
+  const handleCreateTextAtPoint = useCallback(
+    (point: { x: number; y: number }, sheetWidth: number) => {
+      const prevId = selectedTextIdRef.current;
+      if (prevId) {
+        pruneTextIfEmpty(prevId);
+      }
+      const { project, board } = getActiveIds();
+      const newItem = createTextItemAtPoint(point, sheetWidth, defaultTextStyle);
+      commitBoardMutation(project.id, board.id, (b) => ({
+        texts: [...b.data.texts, newItem],
+        minSheetHeight: newItem.y + 180,
+      }));
+      setSelectedImageId(null);
+      setSelectedTextId(newItem.id);
+      setEditingTextId(newItem.id);
+    },
+    [commitBoardMutation, defaultTextStyle, getActiveIds, pruneTextIfEmpty]
+  );
+
+  const handleCommitTextContent = useCallback(
+    (textId: string, nextContent: string, exitEditing: boolean) => {
+      const owner = findBoardOwningText(textId);
+      if (owner && owner.text.content !== nextContent) {
+        commitBoardMutation(owner.project.id, owner.board.id, (b) => ({
+          texts: b.data.texts.map((t) =>
+            t.id === textId ? { ...t, content: nextContent } : t
+          ),
+        }));
+      }
+      if (exitEditing && editingTextIdRef.current === textId) {
+        setEditingTextId(null);
+      }
+    },
+    [commitBoardMutation, findBoardOwningText]
+  );
+
+  const handleCommitTextTransform = useCallback(
+    (textId: string, nextGeom: { x: number; y: number; width: number }) => {
+      const owner = findBoardOwningText(textId);
+      if (!owner) return;
+      commitBoardMutation(owner.project.id, owner.board.id, (b) => {
+        const existing = b.data.texts.find((t) => t.id === textId);
+        if (!existing) return null;
+        if (
+          existing.x === nextGeom.x &&
+          existing.y === nextGeom.y &&
+          existing.width === nextGeom.width
+        ) {
+          return null;
+        }
+        return {
+          texts: b.data.texts.map((t) =>
+            t.id === textId ? { ...t, ...nextGeom } : t
+          ),
+          minSheetHeight: nextGeom.y + 180,
+        };
+      });
+    },
+    [commitBoardMutation, findBoardOwningText]
+  );
+
+  const handleUpdateTextStyle = useCallback(
+    (patch: Partial<TextStyle>) => {
+      setDefaultTextStyle((prev) => ({ ...prev, ...patch }));
+      const targetId = selectedTextIdRef.current;
+      if (!targetId) return;
+      const owner = findBoardOwningText(targetId);
+      if (!owner) return;
+      commitBoardMutation(owner.project.id, owner.board.id, (b) => {
+        const existing = b.data.texts.find((t) => t.id === targetId);
+        if (!existing) return null;
+        const changed = (Object.keys(patch) as Array<keyof TextStyle>).some(
+          (key) => existing[key] !== patch[key]
+        );
+        if (!changed) return null;
+        return {
+          texts: b.data.texts.map((t) =>
+            t.id === targetId ? { ...t, ...patch } : t
+          ),
+        };
+      });
+    },
+    [commitBoardMutation, findBoardOwningText]
+  );
+
+  const handleDeleteText = useCallback(
+    (textId: string) => {
+      const owner = findBoardOwningText(textId);
+      if (!owner) return;
+      const deleted = commitBoardMutation(owner.project.id, owner.board.id, (b) => {
+        if (!b.data.texts.some((t) => t.id === textId)) return null;
+        return {
+          texts: b.data.texts.filter((t) => t.id !== textId),
+        };
+      });
+      if (deleted) {
+        if (selectedTextIdRef.current === textId) setSelectedTextId(null);
+        if (editingTextIdRef.current === textId) setEditingTextId(null);
+      }
+    },
+    [commitBoardMutation, findBoardOwningText]
+  );
+
+  const handleRequestExpandSheet = useCallback(
+    (minHeight: number) => {
+      const { project, board } = getActiveIds();
+      if (minHeight <= board.sheetHeight) return;
+      const targetHeight = Math.ceil(minHeight / 100) * 100;
+      const currentWorkspace = workspaceRef.current;
+      const nextWorkspace: WorkspaceState = {
+        ...currentWorkspace,
+        projects: currentWorkspace.projects.map((p) =>
+          p.id === project.id
+            ? {
+                ...p,
+                boards: p.boards.map((b) =>
+                  b.id === board.id && targetHeight > b.sheetHeight
+                    ? { ...b, sheetHeight: targetHeight }
+                    : b
+                ),
+              }
+            : p
+        ),
+      };
+      workspaceRef.current = nextWorkspace;
+      setWorkspace(nextWorkspace);
+    },
+    [getActiveIds]
+  );
+
+  const handleInsertImageFiles = useCallback(
+    async (files: File[], dropPoint?: { x: number; y: number }) => {
+      if (files.length === 0) return;
+
+      const { project, board } = getActiveIds();
+      const targetProjectId = project.id;
+      const targetBoardId = board.id;
+
+      const scroller = scrollContainerRef.current;
+      const surface = scroller?.querySelector<HTMLElement>('[data-board-surface="true"]');
+      const sheetWidth = surface?.clientWidth || scroller?.clientWidth || 1000;
+      const anchorX = dropPoint ? dropPoint.x : sheetWidth / 2;
+      const anchorY = dropPoint
+        ? dropPoint.y
+        : (scroller?.scrollTop ?? 0) + (scroller?.clientHeight ?? 700) / 2;
+
+      const loaded: ImageItem[] = [];
+      let failedCount = 0;
+
+      for (let i = 0; i < files.length; i += 1) {
+        try {
+          const asset = await loadImageAssetFromFile(files[i]);
+          loaded.push(
+            createPlacedImageItem(asset, {
+              sheetWidth,
+              anchorX,
+              anchorY,
+              cascadeIndex: loaded.length,
+            })
+          );
+        } catch {
+          failedCount += 1;
+        }
+      }
+
+      if (loaded.length > 0) {
+        const requiredHeight = Math.max(...loaded.map((img) => img.y + img.height + 160));
+        commitBoardMutation(targetProjectId, targetBoardId, (b) => ({
+          images: [...b.data.images, ...loaded],
+          minSheetHeight: requiredHeight,
+        }));
+
+        // Select the newly inserted image if the user is still on that board
+        const currentActive = getActiveIds();
+        if (currentActive.project.id === targetProjectId && currentActive.board.id === targetBoardId) {
+          setActiveTool('cursor');
+          setSelectedImageId(loaded[loaded.length - 1].id);
+        }
+      }
+
+      if (failedCount > 0) {
+        showToast(
+          loaded.length > 0
+            ? `Часть файлов (${failedCount}) не удалось загрузить как изображения.`
+            : 'Не удалось загрузить изображение. Проверьте формат файла.',
+          'error'
+        );
+      }
+    },
+    [commitBoardMutation, getActiveIds, showToast]
+  );
+
+  const handleImageFileInputChange = (event: React.ChangeEvent<HTMLInputElement>) => {
+    const files = extractImageFilesFromFileList(event.target.files);
+    event.target.value = '';
+    if (files.length === 0) return;
+    void handleInsertImageFiles(files);
+  };
+
+  const handleUndo = useCallback(() => {
+    const { project, board } = getActiveIds();
+    const prevHistories = boardHistoriesRef.current;
+    const entry = prevHistories[board.id];
+    if (!entry || entry.past.length === 0) return;
+
+    const previousSnapshot = entry.past[entry.past.length - 1];
+    const currentSnapshot: BoardSnapshot = {
+      strokes: board.data.strokes,
+      images: board.data.images,
+      texts: board.data.texts,
+    };
+    const nextHistories: Record<string, BoardHistory> = {
+      ...prevHistories,
+      [board.id]: {
+        past: entry.past.slice(0, -1),
+        future: [currentSnapshot, ...entry.future].slice(0, MAX_HISTORY_STEPS),
+      },
+    };
+    boardHistoriesRef.current = nextHistories;
+    setBoardHistories(nextHistories);
+    applyBoardSnapshotSync(project.id, board.id, previousSnapshot);
+
+    if (
+      selectedImageIdRef.current &&
+      !previousSnapshot.images.some((img) => img.id === selectedImageIdRef.current)
+    ) {
+      setSelectedImageId(null);
+    }
+    if (
+      selectedTextIdRef.current &&
+      !previousSnapshot.texts.some((t) => t.id === selectedTextIdRef.current)
+    ) {
+      setSelectedTextId(null);
+      setEditingTextId(null);
+    }
+  }, [applyBoardSnapshotSync, getActiveIds]);
+
+  const handleRedo = useCallback(() => {
+    const { project, board } = getActiveIds();
+    const prevHistories = boardHistoriesRef.current;
+    const entry = prevHistories[board.id];
+    if (!entry || entry.future.length === 0) return;
+
+    const nextSnapshot = entry.future[0];
+    const currentSnapshot: BoardSnapshot = {
+      strokes: board.data.strokes,
+      images: board.data.images,
+      texts: board.data.texts,
+    };
+    const nextHistories: Record<string, BoardHistory> = {
+      ...prevHistories,
+      [board.id]: {
+        past: [...entry.past, currentSnapshot].slice(-MAX_HISTORY_STEPS),
+        future: entry.future.slice(1),
+      },
+    };
+    boardHistoriesRef.current = nextHistories;
+    setBoardHistories(nextHistories);
+    applyBoardSnapshotSync(project.id, board.id, nextSnapshot);
+
+    if (
+      selectedImageIdRef.current &&
+      !nextSnapshot.images.some((img) => img.id === selectedImageIdRef.current)
+    ) {
+      setSelectedImageId(null);
+    }
+    if (
+      selectedTextIdRef.current &&
+      !nextSnapshot.texts.some((t) => t.id === selectedTextIdRef.current)
+    ) {
+      setSelectedTextId(null);
+      setEditingTextId(null);
+    }
+  }, [applyBoardSnapshotSync, getActiveIds]);
+
+  // Keyboard shortcuts: Ctrl+Z (Undo), Ctrl+Y / Ctrl+Shift+Z (Redo), Delete/Backspace, Enter, Escape
+  useEffect(() => {
+    const isEditableTarget = (target: EventTarget | null) => {
+      const el = target as HTMLElement | null;
+      return Boolean(
+        el &&
+          (el.tagName === 'INPUT' ||
+            el.tagName === 'TEXTAREA' ||
+            el.tagName === 'SELECT' ||
+            el.isContentEditable)
+      );
+    };
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && !event.altKey) {
+        const keyLower = event.key.toLowerCase();
+        if (event.code === 'KeyS' || keyLower === 's') {
+          event.preventDefault();
+          void handleManualSaveProject();
+          return;
+        }
+      }
+
+      if (
+        driveModalMode !== 'none' ||
+        driveConflict !== null ||
+        projectToDelete !== null ||
+        projectsModalOpen
+      ) {
+        return;
+      }
+      if (isEditableTarget(event.target)) return;
+
+      if (event.key === 'Escape') {
+        if (selectedImageIdRef.current) {
+          setSelectedImageId(null);
+          return;
+        }
+        if (selectedTextIdRef.current) {
+          handleSelectText(null);
+          return;
+        }
+      }
+
+      if (
+        event.key === 'Enter' &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        !event.altKey &&
+        activeToolRef.current !== 'brush' &&
+        selectedTextIdRef.current &&
+        !editingTextIdRef.current
+      ) {
+        event.preventDefault();
+        setEditingTextId(selectedTextIdRef.current);
+        return;
+      }
+
+      if (
+        (event.key === 'Delete' || event.key === 'Backspace') &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        !event.altKey
+      ) {
+        if (activeToolRef.current === 'cursor' && selectedImageIdRef.current) {
+          event.preventDefault();
+          handleDeleteImage(selectedImageIdRef.current);
+          return;
+        }
+        if (activeToolRef.current !== 'brush' && selectedTextIdRef.current) {
+          event.preventDefault();
+          handleDeleteText(selectedTextIdRef.current);
+          return;
+        }
+      }
+
+      if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
+
+      const code = event.code;
+      const key = event.key.toLowerCase();
+      const isZ = code === 'KeyZ' || key === 'z';
+      const isY = code === 'KeyY' || key === 'y';
+
+      if (isZ && !event.shiftKey) {
+        event.preventDefault();
+        handleUndo();
+      } else if (isY || (isZ && event.shiftKey)) {
+        event.preventDefault();
+        handleRedo();
+      }
+    };
+
+    const handlePaste = (event: ClipboardEvent) => {
+      if (
+        driveModalMode !== 'none' ||
+        driveConflict !== null ||
+        projectToDelete !== null ||
+        projectsModalOpen
+      ) {
+        return;
+      }
+      if (isEditableTarget(event.target)) return;
+
+      const files = extractImageFilesFromClipboard(event.clipboardData);
+      if (files.length === 0) return;
+
+      event.preventDefault();
+      void handleInsertImageFiles(files);
+    };
+
+    const preventWindowFileDrop = (event: DragEvent) => {
+      if (event.dataTransfer && Array.from(event.dataTransfer.types).includes('Files')) {
+        event.preventDefault();
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('paste', handlePaste);
+    window.addEventListener('dragover', preventWindowFileDrop);
+    window.addEventListener('drop', preventWindowFileDrop);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('paste', handlePaste);
+      window.removeEventListener('dragover', preventWindowFileDrop);
+      window.removeEventListener('drop', preventWindowFileDrop);
+    };
+  }, [
+    driveConflict,
+    driveModalMode,
+    handleDeleteImage,
+    handleDeleteText,
+    handleInsertImageFiles,
+    handleManualSaveProject,
+    handleRedo,
+    handleSelectText,
+    handleUndo,
+    projectToDelete,
+    projectsModalOpen,
+  ]);
+
+  /* ───────────────────────── Project Mutations ───────────────────────── */
+
+  const updateProject = useCallback((projectId: string, updater: (project: Project) => Project) => {
+    setWorkspace((prev) => ({
+      ...prev,
+      projects: prev.projects.map((p) =>
+        p.id === projectId ? { ...updater(p), updatedAt: new Date().toISOString() } : p
+      ),
+    }));
+  }, []);
+
+  const handleSelectProject = (projectId: string) => {
+    setWorkspace((prev) => ({ ...prev, activeProjectId: projectId }));
+    setProjectMenuOpen(false);
+    setEditingBoardId(null);
+    setEditingTopBoard(false);
+    setConfirmDeleteBoardId(null);
+  };
+
+  const handleCreateProject = (customName?: string) => {
+    const nextIndex = workspaceRef.current.projects.length + 1;
+    const resolvedName =
+      typeof customName === 'string' && customName.trim()
+        ? customName.trim()
+        : `Проект ${nextIndex}`;
+    const newProject = createProject(resolvedName);
+    setWorkspace((prev) => ({
+      projects: [newProject, ...prev.projects],
+      activeProjectId: newProject.id,
+    }));
+    setProjectMenuOpen(false);
+    setConfirmDeleteBoardId(null);
+    showToast(`Создан проект «${newProject.name}»`, 'success');
+  };
+
+  const handleRenameProject = (projectId: string, nextName: string) => {
+    const trimmed = nextName.trim();
+    if (!trimmed) return;
+    updateProject(projectId, (p) => ({ ...p, name: trimmed }));
+  };
+
+  const commitProjectRename = (projectId: string) => {
+    const trimmed = editingProjectName.trim();
+    if (trimmed) {
+      handleRenameProject(projectId, trimmed);
+    }
+    setEditingProjectId(null);
+    setEditingProjectName('');
+  };
+
+  const deleteProjectById = useCallback(
+    (projectId: string) => {
+      const current = workspaceRef.current;
+      const target = current.projects.find((p) => p.id === projectId);
+      if (!target) return;
+
+      const remaining = current.projects.filter((p) => p.id !== projectId);
+      let nextWorkspace: WorkspaceState;
+      let replacementProject: Project | undefined;
+
+      if (remaining.length === 0) {
+        replacementProject = createProject('Новый проект');
+        nextWorkspace = {
+          projects: [replacementProject],
+          activeProjectId: replacementProject.id,
+        };
+      } else {
+        const nextActive =
+          current.activeProjectId === projectId ? remaining[0].id : current.activeProjectId;
+        nextWorkspace = { projects: remaining, activeProjectId: nextActive };
+      }
+
+      workspaceRef.current = nextWorkspace;
+      setWorkspace(nextWorkspace);
+      delete savedFileHandlesRef.current[projectId];
+      lastSavedProjectsRef.current.delete(projectId);
+      if (replacementProject) {
+        lastSavedProjectsRef.current.set(replacementProject.id, replacementProject);
+      }
+      lastSavedActiveIdRef.current = nextWorkspace.activeProjectId;
+
+      void deleteProjectFromIndexedDb(
+        projectId,
+        nextWorkspace.activeProjectId,
+        replacementProject
+      ).catch(() => {
+        showToast('Не удалось удалить проект из локального хранилища.', 'error');
+      });
+
+      setProjectToDelete(null);
+      setProjectMenuOpen(false);
+      showToast(`Проект «${target.name}» удалён`);
+    },
+    [showToast]
+  );
+
+  const confirmDeleteProject = () => {
+    if (!projectToDelete) return;
+    deleteProjectById(projectToDelete.id);
+  };
+
+  /* ───────────────────────── Board Mutations ───────────────────────── */
+
+  const handleSelectBoard = (boardId: string) => {
+    if (boardId === activeBoard.id) return;
+    updateProject(activeProject.id, (p) => ({ ...p, activeBoardId: boardId }));
+    setConfirmDeleteBoardId(null);
+    setEditingTopBoard(false);
+  };
+
+  const handleCreateBoard = () => {
+    const nextNum = activeProject.boards.length + 1;
+    const newBoard = createBoard(`Доска ${nextNum}`);
+    updateProject(activeProject.id, (p) => ({
+      ...p,
+      boards: [...p.boards, newBoard],
+      activeBoardId: newBoard.id,
+    }));
+    setConfirmDeleteBoardId(null);
+  };
+
+  const startBoardRename = (board: Board, fromTopBar = false) => {
+    setConfirmDeleteBoardId(null);
+    if (fromTopBar) {
+      setEditingTopBoard(true);
+      setEditingBoardId(null);
+    } else {
+      setEditingBoardId(board.id);
+      setEditingTopBoard(false);
+    }
+    setEditingBoardName(board.name);
+  };
+
+  const commitBoardRename = (boardId: string) => {
+    const trimmed = editingBoardName.trim();
+    if (trimmed) {
+      updateProject(activeProject.id, (p) => ({
+        ...p,
+        boards: p.boards.map((b) => (b.id === boardId ? { ...b, name: trimmed } : b)),
+      }));
+    }
+    setEditingBoardId(null);
+    setEditingTopBoard(false);
+    setEditingBoardName('');
+  };
+
+  const handleDeleteBoard = (boardId: string) => {
+    updateProject(activeProject.id, (p) => {
+      const remaining = p.boards.filter((b) => b.id !== boardId);
+      if (remaining.length === 0) {
+        const fresh = createBoard('Доска 1');
+        return { ...p, boards: [fresh], activeBoardId: fresh.id };
+      }
+      const nextActive =
+        p.activeBoardId === boardId
+          ? remaining[Math.max(0, p.boards.findIndex((b) => b.id === boardId) - 1)].id
+          : p.activeBoardId;
+      return { ...p, boards: remaining, activeBoardId: nextActive };
+    });
+    delete boardScrollPositionsRef.current[boardId];
+    setBoardHistories((prev) => {
+      if (!(boardId in prev)) return prev;
+      const next = { ...prev };
+      delete next[boardId];
+      boardHistoriesRef.current = next;
+      return next;
+    });
+    setConfirmDeleteBoardId(null);
+  };
+
+  /* ───────────────────────── Infinite Vertical Sheet ───────────────────────── */
+
+  const expandActiveBoardDownward = useCallback(() => {
+    updateProject(activeProject.id, (p) => ({
+      ...p,
+      boards: p.boards.map((b) =>
+        b.id === activeBoard.id ? { ...b, sheetHeight: b.sheetHeight + SHEET_GROW_STEP } : b
+      ),
+    }));
+  }, [activeBoard.id, activeProject.id, updateProject]);
+
+  const handleSheetScroll = (event: React.UIEvent<HTMLDivElement>) => {
+    const el = event.currentTarget;
+    boardScrollPositionsRef.current[activeBoard.id] = el.scrollTop;
+
+    const distanceToBottom = el.scrollHeight - (el.scrollTop + el.clientHeight);
+    if (distanceToBottom <= AUTO_EXPAND_THRESHOLD && el.scrollTop > 0) {
+      const now = Date.now();
+      if (now - lastAutoExpandAtRef.current > 240) {
+        lastAutoExpandAtRef.current = now;
+        expandActiveBoardDownward();
+      }
+    }
+  };
+
+  /* ───────────────────────── Drag & Drop Images onto Sheet ───────────────────────── */
+
+  const hasDraggedFiles = (dt: DataTransfer | null): boolean =>
+    Boolean(dt && Array.from(dt.types).includes('Files'));
+
+  const handleSheetDragEnter = (event: React.DragEvent<HTMLDivElement>) => {
+    if (!hasDraggedFiles(event.dataTransfer)) return;
+    event.preventDefault();
+    dragDepthRef.current += 1;
+    setIsDragOverSheet(true);
+  };
+
+  const handleSheetDragOver = (event: React.DragEvent<HTMLDivElement>) => {
+    if (!hasDraggedFiles(event.dataTransfer)) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'copy';
+  };
+
+  const handleSheetDragLeave = (event: React.DragEvent<HTMLDivElement>) => {
+    if (!hasDraggedFiles(event.dataTransfer)) return;
+    event.preventDefault();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setIsDragOverSheet(false);
+    }
+  };
+
+  const handleSheetDrop = (event: React.DragEvent<HTMLDivElement>) => {
+    if (!hasDraggedFiles(event.dataTransfer)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    dragDepthRef.current = 0;
+    setIsDragOverSheet(false);
+
+    const droppedFiles = Array.from(event.dataTransfer.files);
+    const projectFile = droppedFiles.find(isProjectJsonFile);
+    if (projectFile) {
+      void importProjectFromFile(projectFile);
+      return;
+    }
+
+    const imageFiles = extractImageFilesFromFileList(event.dataTransfer.files);
+    if (imageFiles.length === 0) {
+      showToast(
+        'Поддерживаются изображения (PNG, JPG, WebP, GIF, SVG) и файлы проектов .board.json.',
+        'error'
+      );
+      return;
+    }
+
+    const scroller = scrollContainerRef.current;
+    const surface = scroller?.querySelector<HTMLElement>('[data-board-surface="true"]');
+    let dropPoint: { x: number; y: number } | undefined;
+
+    if (surface) {
+      const rect = surface.getBoundingClientRect();
+      dropPoint = {
+        x: event.clientX - rect.left,
+        y: Math.max(0, event.clientY - rect.top),
+      };
+    } else if (scroller) {
+      const rect = scroller.getBoundingClientRect();
+      dropPoint = {
+        x: event.clientX - rect.left + scroller.scrollLeft,
+        y: Math.max(0, event.clientY - rect.top + scroller.scrollTop),
+      };
+    }
+
+    void handleInsertImageFiles(imageFiles, dropPoint);
+  };
+
+  /* ───────────────────────── .board.json Local Export & Import ───────────────────────── */
+
+  const serializeActiveProject = useCallback(
+    (): { fileName: string; json: string } => serializeProjectToJson(activeProject),
+    [activeProject]
+  );
+
+  const handleExportProject = useCallback(
+    async (projectToExport: Project) => {
+      const result = await exportProjectToLocalFile(
+        projectToExport,
+        savedFileHandlesRef.current[projectToExport.id]
+      );
+      if (!result) return;
+      if (result.handle) {
+        savedFileHandlesRef.current[projectToExport.id] = result.handle;
+      }
+      showToast(`Экспортирован файл: ${result.fileName}`, 'success');
+    },
+    [showToast]
+  );
+
+  const handleSaveToDisk = () => {
+    void handleExportProject(activeProject);
+  };
+
+  const importProjectFromFile = useCallback(
+    async (file: File) => {
+      try {
+        const text = await file.text();
+        const parsed = parseProjectFromJsonText(text);
+
+        if (!parsed) {
+          showToast(
+            'Не удалось распознать файл проекта. Выберите корректный файл .board.json.',
+            'error'
+          );
+          return;
+        }
+
+        const current = workspaceRef.current;
+        const hasIdCollision = current.projects.some((p) => p.id === parsed.id);
+        const hasNameCollision = current.projects.some(
+          (p) => p.name.toLowerCase() === parsed.name.toLowerCase()
+        );
+
+        const now = new Date().toISOString();
+        const imported: Project = {
+          ...parsed,
+          id: hasIdCollision ? createId('proj') : parsed.id,
+          name: hasIdCollision && hasNameCollision ? `${parsed.name} (импорт)` : parsed.name,
+          updatedAt: now,
+        };
+
+        const nextWorkspace: WorkspaceState = {
+          projects: [imported, ...current.projects],
+          activeProjectId: imported.id,
+        };
+
+        workspaceRef.current = nextWorkspace;
+        setWorkspace(nextWorkspace);
+
+        try {
+          await saveWorkspaceMetaAndProjects([imported], imported.id);
+          lastSavedProjectsRef.current.set(imported.id, imported);
+          lastSavedActiveIdRef.current = imported.id;
+        } catch {
+          // Autosave warning will handle persistence fallback
+        }
+
+        setProjectMenuOpen(false);
+        setProjectsModalOpen(false);
+        setEditingBoardId(null);
+        setEditingTopBoard(false);
+        setConfirmDeleteBoardId(null);
+
+        showToast(
+          `Импортирован проект «${imported.name}» (${formatBoardCount(imported.boards.length)})`,
+          'success'
+        );
+      } catch {
+        showToast('Ошибка чтения файла. Выберите корректный файл .board.json.', 'error');
+      }
+    },
+    [showToast]
+  );
+
+  const handleOpenFromDiskFile = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    await importProjectFromFile(file);
+  };
+
+  /* ───────────────────────── Google Drive Sync & Browser ───────────────────────── */
+
+  const fetchDriveFiles = useCallback(async () => {
+    if (!getDriveAccessToken()) return;
+    setIsLoadingDriveFiles(true);
+    setDriveFilesError(null);
+    try {
+      const files = await listDriveProjects();
+      setDriveFiles(files);
+    } catch (error: unknown) {
+      if (error instanceof DriveApiError && error.code === 'AUTH_REQUIRED') {
+        setHasDriveToken(false);
+        setDriveFiles([]);
+      } else {
+        const message =
+          error instanceof Error
+            ? error.message
+            : 'Не удалось загрузить список проектов из Google Диска.';
+        setDriveFilesError(message);
+      }
+    } finally {
+      setIsLoadingDriveFiles(false);
+    }
+  }, []);
+
+  const executeDriveUpload = useCallback(
+    async (mode: 'create' | 'overwrite', targetProjectOverride?: Project) => {
+      const targetProject = targetProjectOverride ?? activeProject;
+      const targetUpdatedAt = targetProject.updatedAt;
+      const { fileName, json } = serializeProjectToJson(targetProject);
+
+      setIsUploadingDrive(true);
+      try {
+        const result = await uploadProjectJsonToDrive({
+          fileName,
+          jsonContent: json,
+          projectId: targetProject.id,
+          boardCount: targetProject.boards.length,
+          existingFileId: mode === 'overwrite' ? targetProject.driveFileId : undefined,
+        });
+
+        const syncedAt = result.modifiedTime || new Date().toISOString();
+        setWorkspace((prev) => ({
+          ...prev,
+          projects: prev.projects.map((p) =>
+            p.id === targetProject.id
+              ? {
+                  ...p,
+                  driveFileId: result.id,
+                  driveFileName: result.name,
+                  driveSyncedAt: syncedAt,
+                  driveSyncedUpdatedAt: targetUpdatedAt,
+                }
+              : p
+          ),
+        }));
+
+        const uploadedEntry: DriveProjectFile = {
+          id: result.id,
+          name: result.name,
+          modifiedTime: syncedAt,
+          size: result.size,
+          webViewLink: result.webViewLink,
+          appProperties: result.appProperties ?? {
+            app: 'list-whiteboard',
+            projectId: targetProject.id,
+            boardCount: String(targetProject.boards.length),
+          },
+        };
+        setDriveFiles((prev) => [
+          uploadedEntry,
+          ...prev.filter((item) => item.id !== uploadedEntry.id),
+        ]);
+
+        setDriveModalMode('none');
+        showToast(
+          mode === 'overwrite'
+            ? `Файл «${result.name}» обновлён в Google Диске`
+            : `Проект сохранён в Google Диск: ${result.name}`,
+          'success',
+          result.webViewLink ? { url: result.webViewLink, label: 'Открыть в Диске' } : undefined
+        );
+      } catch (error: unknown) {
+        if (error instanceof DriveApiError) {
+          if (error.code === 'AUTH_REQUIRED') {
+            setHasDriveToken(false);
+            pendingDriveActionRef.current = 'sync';
+            setDriveModalMode('auth');
+            return;
+          }
+          if (error.code === 'FILE_NOT_FOUND') {
+            setWorkspace((prev) => ({
+              ...prev,
+              projects: prev.projects.map((p) =>
+                p.id === targetProject.id
+                  ? {
+                      ...p,
+                      driveFileId: undefined,
+                      driveFileName: undefined,
+                      driveSyncedAt: undefined,
+                      driveSyncedUpdatedAt: undefined,
+                    }
+                  : p
+              ),
+            }));
+            setDriveModalMode('none');
+            showToast(error.message, 'error');
+            return;
+          }
+          showToast(error.message, 'error');
+        } else {
+          showToast('Не удалось сохранить проект в Google Диск.', 'error');
+        }
+      } finally {
+        setIsUploadingDrive(false);
+      }
+    },
+    [activeProject, showToast]
+  );
+
+  const handleSyncDriveClick = useCallback(() => {
+    if (!getDriveAccessToken() || !hasDriveToken) {
+      pendingDriveActionRef.current = 'sync';
+      setDriveModalMode('auth');
+      return;
+    }
+    if (activeProject.driveFileId) {
+      // Mandatory explicit user confirmation before overwriting an existing file in Google Drive
+      setDriveModalMode('overwrite');
+      return;
+    }
+    void executeDriveUpload('create', activeProject);
+  }, [activeProject, executeDriveUpload, hasDriveToken]);
+
+  const applyOpenedDriveProject = useCallback(
+    async (downloaded: Project, resolution: 'replace' | 'copy' | 'insert') => {
+      const current = workspaceRef.current;
+      let finalProject: Project;
+      let nextProjects: Project[];
+
+      if (resolution === 'replace') {
+        const existing = current.projects.find(
+          (p) => p.driveFileId === downloaded.driveFileId || p.id === downloaded.id
+        );
+        if (existing) {
+          finalProject = {
+            ...downloaded,
+            id: existing.id,
+          };
+          nextProjects = current.projects.map((p) => (p.id === existing.id ? finalProject : p));
+        } else {
+          finalProject = downloaded;
+          nextProjects = [finalProject, ...current.projects];
+        }
+      } else if (resolution === 'copy') {
+        finalProject = {
+          ...downloaded,
+          id: createId('proj'),
+          name: `${downloaded.name} (из Drive)`,
+          driveFileId: undefined,
+          driveFileName: undefined,
+          driveSyncedAt: undefined,
+          driveSyncedUpdatedAt: undefined,
+        };
+        nextProjects = [finalProject, ...current.projects];
+      } else {
+        const idCollision = current.projects.some((p) => p.id === downloaded.id);
+        finalProject = idCollision ? { ...downloaded, id: createId('proj') } : downloaded;
+        nextProjects = [finalProject, ...current.projects];
+      }
+
+      const nextWorkspace: WorkspaceState = {
+        projects: nextProjects,
+        activeProjectId: finalProject.id,
+      };
+      workspaceRef.current = nextWorkspace;
+      setWorkspace(nextWorkspace);
+
+      try {
+        await saveWorkspaceMetaAndProjects([finalProject], finalProject.id);
+        lastSavedProjectsRef.current.set(finalProject.id, finalProject);
+        lastSavedActiveIdRef.current = finalProject.id;
+      } catch {
+        // Autosave fallback handles persistence warnings
+      }
+
+      setDriveConflict(null);
+      setProjectMenuOpen(false);
+      setProjectsModalOpen(false);
+      setEditingBoardId(null);
+      setEditingTopBoard(false);
+      setConfirmDeleteBoardId(null);
+
+      showToast(
+        `Открыт проект из Google Диска: «${finalProject.name}» (${formatBoardCount(
+          finalProject.boards.length
+        )})`,
+        'success'
+      );
+    },
+    [showToast]
+  );
+
+  const handleOpenDriveFile = useCallback(
+    async (file: DriveProjectFile) => {
+      if (!getDriveAccessToken() || !hasDriveToken) {
+        setDriveModalMode('auth');
+        return;
+      }
+      setOpeningDriveFileId(file.id);
+      try {
+        const { project: downloaded } = await downloadDriveProject(file);
+        const current = workspaceRef.current;
+        const existing = current.projects.find(
+          (p) => p.driveFileId === file.id || p.id === downloaded.id
+        );
+
+        if (existing) {
+          const isLocalSynced =
+            Boolean(existing.driveFileId === file.id) &&
+            Boolean(existing.driveSyncedUpdatedAt) &&
+            existing.driveSyncedUpdatedAt === existing.updatedAt;
+          const isSameTimestamp = existing.updatedAt === downloaded.updatedAt;
+
+          if (isLocalSynced || isSameTimestamp) {
+            await applyOpenedDriveProject(downloaded, 'replace');
+          } else {
+            setDriveConflict({ downloaded, existing });
+          }
+        } else {
+          await applyOpenedDriveProject(downloaded, 'insert');
+        }
+      } catch (error: unknown) {
+        if (error instanceof DriveApiError && error.code === 'AUTH_REQUIRED') {
+          setHasDriveToken(false);
+          setDriveModalMode('auth');
+          return;
+        }
+        const message =
+          error instanceof Error ? error.message : 'Не удалось открыть проект из Google Диска.';
+        showToast(message, 'error');
+      } finally {
+        setOpeningDriveFileId(null);
+      }
+    },
+    [applyOpenedDriveProject, hasDriveToken, showToast]
+  );
+
+  const handleGoogleSignIn = useCallback(async () => {
+    setIsSigningInDrive(true);
+    try {
+      const res = await signInWithGoogleDrive();
+      setGoogleUser(res.user);
+      setHasDriveToken(true);
+      setDriveFilesError(null);
+
+      const pending = pendingDriveActionRef.current;
+      pendingDriveActionRef.current = 'none';
+
+      void fetchDriveFiles();
+
+      if (pending === 'sync') {
+        if (activeProject.driveFileId) {
+          setDriveModalMode('overwrite');
+        } else {
+          setDriveModalMode('none');
+          await executeDriveUpload('create', activeProject);
+        }
+      } else {
+        setDriveModalMode('none');
+        showToast(`Вы вошли как ${res.user.email ?? 'пользователь Google'}`, 'success');
+      }
+    } catch {
+      pendingDriveActionRef.current = 'none';
+      showToast('Вход в Google отменён или не выполнен.', 'error');
+    } finally {
+      setIsSigningInDrive(false);
+    }
+  }, [activeProject, executeDriveUpload, fetchDriveFiles, showToast]);
+
+  const handleGoogleSignOut = useCallback(async () => {
+    await signOutGoogleDrive();
+    pendingDriveActionRef.current = 'none';
+    setGoogleUser(null);
+    setHasDriveToken(false);
+    setDriveFiles([]);
+    setDriveFilesError(null);
+    setDriveConflict(null);
+    setDriveModalMode('none');
+    showToast('Вы вышли из аккаунта Google');
+  }, [showToast]);
+
+  /* ───────────────────────── Render ───────────────────────── */
+
+  if (!isHydrated) {
+    return (
+      <div className="h-screen w-screen flex items-center justify-center bg-white text-zinc-500">
+        <div className="flex items-center gap-2.5 text-sm">
+          <Loader2 className="w-4 h-4 animate-spin text-zinc-400" />
+          <span>Загрузка проектов…</span>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="h-screen w-screen flex flex-col overflow-hidden bg-white text-zinc-900">
+      {/* Hidden local file inputs for importing .board.json projects and inserting images */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept=".board.json,.json,application/json"
+        className="hidden"
+        onChange={handleOpenFromDiskFile}
+      />
+      <input
+        ref={imageInputRef}
+        type="file"
+        accept="image/*"
+        multiple
+        className="hidden"
+        onChange={handleImageFileInputChange}
+      />
+
+      {/* Compact Top Bar */}
+      <header className="h-12 shrink-0 bg-[#F8F9FA] border-b border-zinc-200 px-3 flex items-center justify-between gap-3 select-none z-20">
+        {/* Left Zone: Sidebar toggle + My Projects + Project Switcher + Active Board Title */}
+        <div className="flex items-center gap-1.5 min-w-0 flex-1">
+          <button
+            type="button"
+            onClick={() => setSidebarOpen((v) => !v)}
+            title={sidebarOpen ? 'Свернуть панель досок' : 'Показать панель досок'}
+            aria-label={sidebarOpen ? 'Свернуть панель досок' : 'Показать панель досок'}
+            className="h-8 w-8 shrink-0 inline-flex items-center justify-center rounded-md text-zinc-600 hover:text-zinc-950 hover:bg-zinc-200/60 transition-colors focus-visible:outline-2 focus-visible:outline-blue-600 cursor-pointer"
+          >
+            {sidebarOpen ? (
+              <PanelLeftClose className="w-4 h-4" />
+            ) : (
+              <PanelLeftOpen className="w-4 h-4" />
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setProjectMenuOpen(false);
+              setProjectsModalTab('local');
+              setProjectsModalOpen(true);
+            }}
+            title="Открыть окно управления проектами"
+            className="h-8 px-2.5 rounded-md border border-zinc-200 bg-white hover:bg-zinc-100 text-zinc-800 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors focus-visible:outline-2 focus-visible:outline-blue-600 cursor-pointer"
+          >
+            <FolderKanban className="w-3.5 h-3.5 text-zinc-600" />
+            <span>Мои проекты</span>
+          </button>
+
+          {/* Project Switcher Dropdown */}
+          <div ref={projectMenuRef} className="relative min-w-0">
+            <button
+              type="button"
+              onClick={() => setProjectMenuOpen((v) => !v)}
+              aria-expanded={projectMenuOpen}
+              className="h-8 px-2 inline-flex items-center gap-1.5 rounded-md text-sm font-semibold text-zinc-900 hover:bg-zinc-200/60 transition-colors focus-visible:outline-2 focus-visible:outline-blue-600 max-w-[180px] cursor-pointer"
+            >
+              <span className="truncate">{activeProject.name}</span>
+              <ChevronDown
+                className={`w-3.5 h-3.5 shrink-0 text-zinc-500 transition-transform duration-150 ${
+                  projectMenuOpen ? 'rotate-180' : ''
+                }`}
+              />
+            </button>
+
+            {projectMenuOpen && (
+              <div className="absolute left-0 top-full mt-1.5 w-72 bg-white border border-zinc-200 rounded-lg shadow-lg py-1.5 z-50">
+                <div className="px-3 py-1.5 flex items-center justify-between text-xs text-zinc-500">
+                  <span>Проекты</span>
+                  <span className="font-mono-tabular">{workspace.projects.length}</span>
+                </div>
+
+                <div className="max-h-64 overflow-y-auto px-1.5 space-y-0.5">
+                  {workspace.projects.map((project) => {
+                    const isActive = project.id === activeProject.id;
+                    const isEditing = editingProjectId === project.id;
+
+                    return (
+                      <div
+                        key={project.id}
+                        className={`group flex items-center justify-between gap-2 rounded-md px-2 py-1.5 transition-colors ${
+                          isActive
+                            ? 'bg-zinc-100 text-zinc-950'
+                            : 'text-zinc-700 hover:bg-zinc-50'
+                        }`}
+                      >
+                        {isEditing ? (
+                          <input
+                            type="text"
+                            autoFocus
+                            value={editingProjectName}
+                            onChange={(e) => setEditingProjectName(e.target.value)}
+                            onBlur={() => commitProjectRename(project.id)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') commitProjectRename(project.id);
+                              if (e.key === 'Escape') setEditingProjectId(null);
+                            }}
+                            className="w-full text-sm bg-white border border-blue-500 rounded px-1.5 py-0.5 text-zinc-900 focus:outline-none"
+                          />
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => handleSelectProject(project.id)}
+                              className="flex-1 min-w-0 text-left cursor-pointer"
+                            >
+                              <div className="text-sm font-medium truncate">{project.name}</div>
+                              <div className="text-xs text-zinc-500">
+                                {formatBoardCount(project.boards.length)}
+                              </div>
+                            </button>
+                            <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity shrink-0">
+                              <button
+                                type="button"
+                                title="Переименовать проект"
+                                aria-label="Переименовать проект"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setEditingProjectId(project.id);
+                                  setEditingProjectName(project.name);
+                                }}
+                                className="p-1 rounded text-zinc-500 hover:text-zinc-900 hover:bg-zinc-200/70 cursor-pointer"
+                              >
+                                <Pencil className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                title="Удалить проект"
+                                aria-label="Удалить проект"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setProjectToDelete(project);
+                                }}
+                                className="p-1 rounded text-zinc-500 hover:text-red-600 hover:bg-red-50 cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <div className="my-1.5 border-t border-zinc-200" />
+
+                <div className="px-1.5 space-y-0.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setProjectMenuOpen(false);
+                      setProjectsModalTab('local');
+                      setProjectsModalOpen(true);
+                    }}
+                    className="w-full flex items-center gap-2 px-2 py-1.5 rounded-md text-sm text-zinc-800 hover:bg-zinc-100 transition-colors cursor-pointer"
+                  >
+                    <FolderKanban className="w-4 h-4 text-zinc-500" />
+                    <span>Все проекты…</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setProjectMenuOpen(false);
+                      setProjectsModalTab('drive');
+                      setProjectsModalOpen(true);
+                      if (hasDriveToken) {
+                        void fetchDriveFiles();
+                      }
+                    }}
+                    className="w-full flex items-center gap-2 px-2 py-1.5 rounded-md text-sm text-zinc-800 hover:bg-zinc-100 transition-colors cursor-pointer"
+                  >
+                    <Cloud className="w-4 h-4 text-zinc-500" />
+                    <span>Открыть с Google Диска…</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleCreateProject()}
+                    className="w-full flex items-center gap-2 px-2 py-1.5 rounded-md text-sm text-zinc-800 hover:bg-zinc-100 transition-colors cursor-pointer"
+                  >
+                    <Plus className="w-4 h-4 text-zinc-500" />
+                    <span>Новый проект</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setProjectMenuOpen(false);
+                      void handleExportProject(activeProject);
+                    }}
+                    className="w-full flex items-center gap-2 px-2 py-1.5 rounded-md text-sm text-zinc-800 hover:bg-zinc-100 transition-colors cursor-pointer"
+                  >
+                    <Download className="w-4 h-4 text-zinc-500" />
+                    <span>Экспорт .board.json</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    className="w-full flex items-center gap-2 px-2 py-1.5 rounded-md text-sm text-zinc-800 hover:bg-zinc-100 transition-colors cursor-pointer"
+                  >
+                    <Upload className="w-4 h-4 text-zinc-500" />
+                    <span>Импорт .board.json…</span>
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+
+          <span className="text-zinc-300 select-none" aria-hidden="true">
+            /
+          </span>
+
+          {/* Active Board Title (click to inline rename) */}
+          {editingTopBoard ? (
+            <input
+              type="text"
+              autoFocus
+              value={editingBoardName}
+              onChange={(e) => setEditingBoardName(e.target.value)}
+              onBlur={() => commitBoardRename(activeBoard.id)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') commitBoardRename(activeBoard.id);
+                if (e.key === 'Escape') {
+                  setEditingTopBoard(false);
+                  setEditingBoardName('');
+                }
+              }}
+              className="h-7 px-2 text-sm bg-white border border-blue-500 rounded-md text-zinc-900 focus:outline-none w-48"
+            />
+          ) : (
+            <button
+              type="button"
+              onClick={() => startBoardRename(activeBoard, true)}
+              title="Нажмите, чтобы переименовать доску"
+              className="h-8 px-2 rounded-md text-sm font-medium text-zinc-600 hover:text-zinc-950 hover:bg-zinc-200/60 transition-colors truncate max-w-[200px] cursor-pointer"
+            >
+              {activeBoard.name}
+            </button>
+          )}
+        </div>
+
+        {/* Center Zone: Board Tools & Per-Board Undo/Redo */}
+        <div
+          role="toolbar"
+          aria-label="Инструменты доски"
+          className="flex items-center gap-1 bg-white border border-zinc-200 rounded-lg p-0.5 shrink-0"
+        >
+          <button
+            type="button"
+            aria-pressed={activeTool === 'cursor'}
+            onClick={() => setActiveTool('cursor')}
+            className={`h-7 px-3 rounded-md inline-flex items-center gap-1.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors focus-visible:outline-2 focus-visible:outline-blue-600 cursor-pointer ${
+              activeTool === 'cursor'
+                ? 'bg-zinc-900 text-white'
+                : 'text-zinc-600 hover:text-zinc-900 hover:bg-zinc-100'
+            }`}
+          >
+            <MousePointer2 className="w-3.5 h-3.5" />
+            <span>Курсор</span>
+          </button>
+
+          <button
+            type="button"
+            aria-pressed={activeTool === 'brush'}
+            onClick={() => {
+              if (activeTool === 'brush') {
+                setBrushBarCollapsed((prev) => !prev);
+              } else {
+                setActiveTool('brush');
+                setBrushBarCollapsed(false);
+              }
+            }}
+            className={`h-7 px-3 rounded-md inline-flex items-center gap-1.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors focus-visible:outline-2 focus-visible:outline-blue-600 cursor-pointer ${
+              activeTool === 'brush'
+                ? 'bg-zinc-900 text-white'
+                : 'text-zinc-600 hover:text-zinc-900 hover:bg-zinc-100'
+            }`}
+          >
+            <Paintbrush className="w-3.5 h-3.5" />
+            <span>Кисть</span>
+            {brushType !== 'eraser' && (
+              <span
+                aria-hidden="true"
+                className={`w-2.5 h-2.5 rounded-[3px] shrink-0 border ${
+                  activeTool === 'brush' ? 'border-white/50' : 'border-zinc-300'
+                }`}
+                style={{ backgroundColor: activeBrushConfig.color }}
+              />
+            )}
+          </button>
+
+          <button
+            type="button"
+            aria-pressed={activeTool === 'text'}
+            onClick={() => setActiveTool('text')}
+            title="Инструмент «Текст»: кликните по листу, чтобы добавить текстовый блок"
+            className={`h-7 px-3 rounded-md inline-flex items-center gap-1.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors focus-visible:outline-2 focus-visible:outline-blue-600 cursor-pointer ${
+              activeTool === 'text'
+                ? 'bg-zinc-900 text-white'
+                : 'text-zinc-600 hover:text-zinc-900 hover:bg-zinc-100'
+            }`}
+          >
+            <Type className="w-3.5 h-3.5" />
+            <span>Текст</span>
+          </button>
+
+          <div className="w-px h-4 bg-zinc-200 mx-0.5 shrink-0" aria-hidden="true" />
+
+          <button
+            type="button"
+            onClick={() => imageInputRef.current?.click()}
+            title="Вставить картинку (выбор файла, drag-and-drop на лист или Ctrl+V)"
+            aria-label="Вставить картинку"
+            className="h-7 px-3 rounded-md inline-flex items-center gap-1.5 text-xs font-medium text-zinc-600 hover:text-zinc-900 hover:bg-zinc-100 whitespace-nowrap shrink-0 transition-colors focus-visible:outline-2 focus-visible:outline-blue-600 cursor-pointer"
+          >
+            <ImagePlus className="w-3.5 h-3.5" />
+            <span>Картинка</span>
+          </button>
+
+          <div className="w-px h-4 bg-zinc-200 mx-0.5 shrink-0" aria-hidden="true" />
+
+          <button
+            type="button"
+            disabled={!canUndo}
+            onClick={handleUndo}
+            title="Отменить (Ctrl+Z)"
+            aria-label="Отменить (Ctrl+Z)"
+            className="h-7 w-7 rounded-md inline-flex items-center justify-center text-zinc-600 hover:text-zinc-900 hover:bg-zinc-100 disabled:opacity-35 disabled:pointer-events-none transition-colors focus-visible:outline-2 focus-visible:outline-blue-600 cursor-pointer"
+          >
+            <Undo2 className="w-3.5 h-3.5" />
+          </button>
+
+          <button
+            type="button"
+            disabled={!canRedo}
+            onClick={handleRedo}
+            title="Повторить (Ctrl+Y)"
+            aria-label="Повторить (Ctrl+Y)"
+            className="h-7 w-7 rounded-md inline-flex items-center justify-center text-zinc-600 hover:text-zinc-900 hover:bg-zinc-100 disabled:opacity-35 disabled:pointer-events-none transition-colors focus-visible:outline-2 focus-visible:outline-blue-600 cursor-pointer"
+          >
+            <Redo2 className="w-3.5 h-3.5" />
+          </button>
+        </div>
+
+        {/* Right Zone: Install PWA + Save Project (IndexedDB) + Export .board.json + Google Drive Sync & OAuth */}
+        <div className="flex items-center justify-end gap-1.5 flex-1 shrink-0">
+          <PWAInstallButton
+            onInstalled={() => showToast('Приложение «Лист» установлено на ПК', 'success')}
+          />
+
+          <button
+            type="button"
+            disabled={isSavingProject}
+            onClick={() => void handleManualSaveProject()}
+            title="Сохранить проект в локальное хранилище (Ctrl+S)"
+            className="h-8 px-2.5 rounded-md border border-zinc-200 bg-white hover:bg-zinc-100 disabled:opacity-60 text-zinc-800 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors focus-visible:outline-2 focus-visible:outline-blue-600 cursor-pointer"
+          >
+            {isSavingProject ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-zinc-500" />
+            ) : justSavedProject ? (
+              <Check className="w-3.5 h-3.5 text-emerald-600" />
+            ) : (
+              <Save className="w-3.5 h-3.5 text-zinc-600" />
+            )}
+            <span className="hidden xl:inline">
+              {justSavedProject ? 'Сохранено' : 'Сохранить'}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleSaveToDisk}
+            title="Экспортировать текущий проект целиком в файл .board.json"
+            className="h-8 px-2 rounded-md border border-zinc-200 bg-white hover:bg-zinc-100 text-zinc-800 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors focus-visible:outline-2 focus-visible:outline-blue-600 cursor-pointer"
+          >
+            <HardDriveDownload className="w-3.5 h-3.5 text-zinc-600" />
+            <span className="hidden 2xl:inline">.board.json</span>
+          </button>
+
+          <div className="w-px h-5 bg-zinc-200 mx-0.5 shrink-0" aria-hidden="true" />
+
+          {/* Compact Google Drive Sync Status */}
+          <div
+            title={
+              activeProject.driveFileName && activeProject.driveSyncedAt
+                ? `Файл: ${activeProject.driveFileName} · Синхронизировано: ${formatProjectUpdatedAt(
+                    activeProject.driveSyncedAt
+                  )}`
+                : 'Статус синхронизации текущего проекта с Google Диском'
+            }
+            aria-live="polite"
+            className="h-8 px-2 rounded-md bg-white border border-zinc-200/80 text-xs inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+          >
+            {activeProjectSyncStatus === 'saving' ? (
+              <>
+                <Loader2 className="w-3 h-3 animate-spin text-blue-600 shrink-0" />
+                <span className="text-blue-700 font-medium hidden md:inline">Сохраняется…</span>
+              </>
+            ) : activeProjectSyncStatus === 'synced' ? (
+              <>
+                <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" aria-hidden="true" />
+                <span className="text-zinc-700 font-medium hidden md:inline">Синхронизировано</span>
+              </>
+            ) : (
+              <>
+                <span className="w-2 h-2 rounded-full bg-amber-500 shrink-0" aria-hidden="true" />
+                <span className="text-zinc-600 hidden md:inline">Не синхронизировано</span>
+              </>
+            )}
+          </div>
+
+          <button
+            type="button"
+            disabled={isUploadingDrive}
+            onClick={handleSyncDriveClick}
+            title="Синхронизировать текущий проект целиком с Google Диском"
+            className="h-8 px-2.5 rounded-md bg-zinc-900 hover:bg-zinc-800 disabled:opacity-60 text-white text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors focus-visible:outline-2 focus-visible:outline-blue-600 cursor-pointer"
+          >
+            {isUploadingDrive ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <RefreshCw className="w-3.5 h-3.5" />
+            )}
+            <span className="hidden lg:inline">Синхронизировать</span>
+          </button>
+
+          {hasDriveToken && googleUser ? (
+            <button
+              type="button"
+              onClick={handleGoogleSignOut}
+              title={`Выйти из аккаунта Google (${googleUser.email ?? ''})`}
+              className="h-8 px-2.5 rounded-md border border-zinc-200 bg-white hover:bg-zinc-100 text-zinc-700 hover:text-zinc-950 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors focus-visible:outline-2 focus-visible:outline-blue-600 cursor-pointer"
+            >
+              <LogOut className="w-3.5 h-3.5 text-zinc-500" />
+              <span>Выйти</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={isSigningInDrive}
+              onClick={handleGoogleSignIn}
+              title="Войти через Google для синхронизации с Google Диском"
+              className="gsi-material-button gsi-material-button-sm shrink-0 whitespace-nowrap"
+            >
+              <svg
+                version="1.1"
+                xmlns="http://www.w3.org/2000/svg"
+                viewBox="0 0 48 48"
+                className="w-4 h-4 shrink-0 block"
+              >
+                <path
+                  fill="#EA4335"
+                  d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"
+                />
+                <path
+                  fill="#4285F4"
+                  d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"
+                />
+                <path
+                  fill="#FBBC05"
+                  d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"
+                />
+                <path
+                  fill="#34A853"
+                  d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"
+                />
+                <path fill="none" d="M0 0h48v48H0z" />
+              </svg>
+              <span className="hidden lg:inline">
+                {isSigningInDrive ? 'Вход…' : 'Войти через Google'}
+              </span>
+            </button>
+          )}
+        </div>
+      </header>
+
+      {/* Main Body: Collapsible Left Sidebar + Full-Width Infinite White Board */}
+      <div className="flex-1 flex min-h-0 overflow-hidden">
+        {/* Left Collapsible Sidebar */}
+        {sidebarOpen && (
+          <aside className="w-64 shrink-0 bg-[#F8F9FA] border-r border-zinc-200 flex flex-col select-none">
+            <div className="p-3 border-b border-zinc-200/80 space-y-2.5">
+              <div className="flex items-center justify-between px-1">
+                <span className="text-xs font-medium text-zinc-500">Доски проекта</span>
+                <span className="text-xs text-zinc-400 font-mono-tabular">
+                  {activeProject.boards.length}
+                </span>
+              </div>
+
+              <button
+                type="button"
+                onClick={handleCreateBoard}
+                className="w-full h-9 px-3 rounded-md bg-white border border-zinc-200 hover:border-zinc-300 hover:bg-zinc-50 text-zinc-900 text-sm font-medium inline-flex items-center justify-center gap-1.5 transition-colors focus-visible:outline-2 focus-visible:outline-blue-600 cursor-pointer"
+              >
+                <Plus className="w-4 h-4 text-zinc-600" />
+                <span>Новая доска</span>
+              </button>
+            </div>
+
+            <nav aria-label="Список досок" className="flex-1 overflow-y-auto p-2 space-y-1">
+              {activeProject.boards.map((board) => {
+                const isActive = board.id === activeBoard.id;
+                const isEditing = editingBoardId === board.id;
+                const isConfirmingDelete = confirmDeleteBoardId === board.id;
+
+                return (
+                  <div
+                    key={board.id}
+                    className={`group flex items-center gap-1.5 rounded-md px-2.5 h-9 transition-colors ${
+                      isActive
+                        ? 'bg-white text-zinc-950 border border-zinc-200/90 shadow-[0_1px_2px_rgba(0,0,0,0.03)]'
+                        : 'text-zinc-700 border border-transparent hover:bg-zinc-200/50'
+                    }`}
+                  >
+                    {isEditing ? (
+                      <input
+                        type="text"
+                        autoFocus
+                        value={editingBoardName}
+                        onChange={(e) => setEditingBoardName(e.target.value)}
+                        onBlur={() => commitBoardRename(board.id)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') commitBoardRename(board.id);
+                          if (e.key === 'Escape') {
+                            setEditingBoardId(null);
+                            setEditingBoardName('');
+                          }
+                        }}
+                        className="w-full text-sm bg-white border border-blue-500 rounded px-1.5 py-0.5 text-zinc-900 focus:outline-none"
+                      />
+                    ) : isConfirmingDelete ? (
+                      <div className="flex items-center justify-between w-full gap-1">
+                        <span className="text-xs text-red-700 truncate">Удалить доску?</span>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteBoard(board.id)}
+                            title="Подтвердить удаление"
+                            aria-label="Подтвердить удаление"
+                            className="p-1 rounded bg-red-600 text-white hover:bg-red-700 cursor-pointer"
+                          >
+                            <Check className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteBoardId(null)}
+                            title="Отмена"
+                            aria-label="Отмена"
+                            className="p-1 rounded text-zinc-500 hover:bg-zinc-200 cursor-pointer"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => handleSelectBoard(board.id)}
+                          onDoubleClick={() => startBoardRename(board, false)}
+                          className={`flex-1 min-w-0 text-left text-sm truncate cursor-pointer ${
+                            isActive ? 'font-medium text-zinc-950' : 'font-normal text-zinc-700'
+                          }`}
+                        >
+                          {board.name}
+                        </button>
+
+                        <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity shrink-0">
+                          <button
+                            type="button"
+                            title="Переименовать доску"
+                            aria-label="Переименовать доску"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              startBoardRename(board, false);
+                            }}
+                            className="p-1 rounded text-zinc-400 hover:text-zinc-900 hover:bg-zinc-200/70 cursor-pointer"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            title="Удалить доску"
+                            aria-label="Удалить доску"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setConfirmDeleteBoardId(board.id);
+                            }}
+                            className="p-1 rounded text-zinc-400 hover:text-red-600 hover:bg-red-50 cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                );
+              })}
+            </nav>
+
+            {googleUser && hasDriveToken && (
+              <div className="px-3 py-2.5 border-t border-zinc-200/80 flex items-center justify-between gap-2 text-xs text-zinc-500">
+                <span className="truncate" title={googleUser.email ?? undefined}>
+                  {googleUser.email}
+                </span>
+                <button
+                  type="button"
+                  onClick={handleGoogleSignOut}
+                  className="text-zinc-500 hover:text-zinc-900 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  Выйти
+                </button>
+              </div>
+            )}
+          </aside>
+        )}
+
+        {/* Center Full-Width Pure White Infinite Sheet */}
+        <div
+          onDragEnter={handleSheetDragEnter}
+          onDragOver={handleSheetDragOver}
+          onDragLeave={handleSheetDragLeave}
+          onDrop={handleSheetDrop}
+          className="relative flex-1 min-w-0 h-full overflow-hidden bg-white"
+        >
+          <main
+            ref={scrollContainerRef}
+            onScroll={handleSheetScroll}
+            className="relative w-full h-full overflow-y-auto bg-white"
+          >
+            {activeTool === 'brush' && (
+              <BrushControlsBar
+                brushType={brushType}
+                brushConfig={activeBrushConfig}
+                collapsed={brushBarCollapsed}
+                onToggleCollapsed={() => setBrushBarCollapsed((prev) => !prev)}
+                onSelectBrushType={setBrushType}
+                onUpdateBrushConfig={handleUpdateBrushConfig}
+              />
+            )}
+
+            {activeTool !== 'brush' &&
+              (activeTool === 'text' ||
+                activeBoard.data.texts.some((t) => t.id === selectedTextId)) && (() => {
+                const selectedTextItem =
+                  selectedTextId !== null
+                    ? activeBoard.data.texts.find((t) => t.id === selectedTextId) ?? null
+                    : null;
+                return (
+                  <TextControlsBar
+                    style={
+                      selectedTextItem
+                        ? extractTextStyle(selectedTextItem)
+                        : defaultTextStyle
+                    }
+                    hasSelection={selectedTextItem !== null}
+                    onUpdateStyle={handleUpdateTextStyle}
+                    onDeleteSelected={
+                      selectedTextItem
+                        ? () => handleDeleteText(selectedTextItem.id)
+                        : undefined
+                    }
+                  />
+                );
+              })()}
+
+            <BoardCanvas
+              key={activeBoard.id}
+              boardId={activeBoard.id}
+              sheetHeight={activeBoard.sheetHeight}
+              strokes={activeBoard.data.strokes}
+              images={activeBoard.data.images}
+              texts={activeBoard.data.texts}
+              selectedImageId={selectedImageId}
+              selectedTextId={selectedTextId}
+              editingTextId={editingTextId}
+              activeTool={activeTool}
+              brushType={brushType}
+              brushConfig={activeBrushConfig}
+              scrollContainerRef={scrollContainerRef}
+              onCommitStroke={handleCommitStroke}
+              onSelectImage={handleSelectImage}
+              onCommitImageTransform={handleCommitImageTransform}
+              onDeleteImage={handleDeleteImage}
+              onMoveImageLayer={handleMoveImageLayer}
+              onCreateTextAtPoint={handleCreateTextAtPoint}
+              onSelectText={handleSelectText}
+              onStartEditText={setEditingTextId}
+              onCommitTextContent={handleCommitTextContent}
+              onCommitTextTransform={handleCommitTextTransform}
+              onDeleteText={handleDeleteText}
+              onRequestExpandSheet={handleRequestExpandSheet}
+            />
+
+            {/* Bottom Manual Expansion Strip */}
+            <div
+              onPointerDown={() => {
+                setSelectedImageId(null);
+                handleSelectText(null);
+              }}
+              className="w-full border-t border-zinc-100 bg-white px-6 py-8 flex flex-col items-center justify-center gap-2.5"
+            >
+              <button
+                type="button"
+                onClick={expandActiveBoardDownward}
+                className="h-9 px-4 rounded-md border border-zinc-200 bg-white hover:bg-zinc-50 hover:border-zinc-300 text-zinc-700 hover:text-zinc-950 text-sm font-medium inline-flex items-center gap-2 transition-colors focus-visible:outline-2 focus-visible:outline-blue-600 cursor-pointer"
+              >
+                <ArrowDown className="w-4 h-4 text-zinc-500" />
+                <span>+ Добавить пространство вниз</span>
+              </button>
+              <span className="text-xs text-zinc-400 font-mono-tabular">
+                Высота листа · {activeBoard.sheetHeight} px
+              </span>
+            </div>
+          </main>
+
+          {/* Drag-and-drop visual frame */}
+          {isDragOverSheet && (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-3 z-40 rounded-xl border-2 border-dashed border-blue-500 bg-blue-50/60 backdrop-blur-[1px] flex items-center justify-center"
+            >
+              <div className="bg-white border border-zinc-200 rounded-lg shadow-md px-5 py-3 flex items-center gap-2.5 text-sm font-medium text-zinc-900">
+                <ImagePlus className="w-4 h-4 text-blue-600 shrink-0" />
+                <span>Отпустите, чтобы вставить картинку на лист</span>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Modal: Google Sign-In for Drive Export */}
+      {driveModalMode === 'auth' && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="drive-auth-title"
+          className="fixed inset-0 z-50 bg-zinc-950/30 flex items-center justify-center p-4"
+        >
+          <div className="w-full max-w-sm bg-white border border-zinc-200 rounded-xl shadow-xl p-6 space-y-5">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h2 id="drive-auth-title" className="text-base font-semibold text-zinc-950">
+                  Выгрузка в Google Диск
+                </h2>
+                <p className="mt-1.5 text-sm text-zinc-600 leading-relaxed">
+                  Войдите в аккаунт Google, чтобы сохранить файл проекта «{activeProject.name}» на
+                  ваш Google Диск.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDriveModalMode('none')}
+                aria-label="Закрыть"
+                className="p-1 rounded-md text-zinc-400 hover:text-zinc-700 hover:bg-zinc-100 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex flex-col gap-2.5">
+              <button
+                type="button"
+                disabled={isSigningInDrive}
+                onClick={handleGoogleSignIn}
+                className="gsi-material-button w-full"
+              >
+                <svg
+                  version="1.1"
+                  xmlns="http://www.w3.org/2000/svg"
+                  viewBox="0 0 48 48"
+                  className="w-[18px] h-[18px] shrink-0 block"
+                >
+                  <path
+                    fill="#EA4335"
+                    d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"
+                  />
+                  <path
+                    fill="#4285F4"
+                    d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"
+                  />
+                  <path
+                    fill="#FBBC05"
+                    d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"
+                  />
+                  <path
+                    fill="#34A853"
+                    d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"
+                  />
+                  <path fill="none" d="M0 0h48v48H0z" />
+                </svg>
+                <span>{isSigningInDrive ? 'Вход…' : 'Войти через Google'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  pendingDriveActionRef.current = 'none';
+                  setDriveModalMode('none');
+                }}
+                className="h-9 px-4 rounded-md text-sm text-zinc-600 hover:text-zinc-900 hover:bg-zinc-100 transition-colors cursor-pointer"
+              >
+                Отмена
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Explicit Confirmation Before Updating Existing Google Drive File */}
+      {driveModalMode === 'overwrite' && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="drive-overwrite-title"
+          className="fixed inset-0 z-50 bg-zinc-950/30 flex items-center justify-center p-4"
+        >
+          <div className="w-full max-w-md bg-white border border-zinc-200 rounded-xl shadow-xl p-6 space-y-5">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h2 id="drive-overwrite-title" className="text-base font-semibold text-zinc-950">
+                  Обновить файл на Google Диске?
+                </h2>
+                <p className="mt-1.5 text-sm text-zinc-600 leading-relaxed">
+                  Проект уже сохранён в Google Диске как «
+                  {activeProject.driveFileName ?? buildProjectFileName(activeProject.name)}» (
+                  {formatBoardCount(activeProject.boards.length)}). Перезаписать существующий файл
+                  или создать новую копию?
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDriveModalMode('none')}
+                aria-label="Закрыть"
+                className="p-1 rounded-md text-zinc-400 hover:text-zinc-700 hover:bg-zinc-100 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setDriveModalMode('none')}
+                className="h-9 px-3.5 rounded-md text-sm text-zinc-600 hover:text-zinc-900 hover:bg-zinc-100 transition-colors cursor-pointer"
+              >
+                Отмена
+              </button>
+              <button
+                type="button"
+                disabled={isUploadingDrive}
+                onClick={() => void executeDriveUpload('create')}
+                className="h-9 px-3.5 rounded-md border border-zinc-200 bg-white hover:bg-zinc-50 text-sm font-medium text-zinc-800 transition-colors cursor-pointer"
+              >
+                Сохранить копией
+              </button>
+              <button
+                type="button"
+                disabled={isUploadingDrive}
+                onClick={() => void executeDriveUpload('overwrite')}
+                className="h-9 px-4 rounded-md bg-zinc-900 hover:bg-zinc-800 text-sm font-medium text-white transition-colors cursor-pointer"
+              >
+                Перезаписать файл
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Conflict Resolution When Opening Drive Project With Unsynced Local Copy */}
+      {driveConflict && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="drive-conflict-title"
+          className="fixed inset-0 z-[60] bg-zinc-950/35 flex items-center justify-center p-4"
+        >
+          <div className="w-full max-w-md bg-white border border-zinc-200 rounded-xl shadow-xl p-6 space-y-5">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h2 id="drive-conflict-title" className="text-base font-semibold text-zinc-950">
+                  Локальная копия отличается от Google Диска
+                </h2>
+                <p className="mt-1.5 text-sm text-zinc-600 leading-relaxed">
+                  В браузере уже есть проект «{driveConflict.existing.name}» с несинхронизированными
+                  изменениями. Заменить его версией из Google Диска или открыть как отдельный проект?
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDriveConflict(null)}
+                aria-label="Закрыть"
+                className="p-1 rounded-md text-zinc-400 hover:text-zinc-700 hover:bg-zinc-100 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setDriveConflict(null)}
+                className="h-9 px-3.5 rounded-md text-sm text-zinc-600 hover:text-zinc-900 hover:bg-zinc-100 transition-colors cursor-pointer"
+              >
+                Отмена
+              </button>
+              <button
+                type="button"
+                onClick={() => void applyOpenedDriveProject(driveConflict.downloaded, 'copy')}
+                className="h-9 px-3.5 rounded-md border border-zinc-200 bg-white hover:bg-zinc-50 text-sm font-medium text-zinc-800 transition-colors cursor-pointer"
+              >
+                Открыть как копию
+              </button>
+              <button
+                type="button"
+                onClick={() => void applyOpenedDriveProject(driveConflict.downloaded, 'replace')}
+                className="h-9 px-4 rounded-md bg-zinc-900 hover:bg-zinc-800 text-sm font-medium text-white transition-colors cursor-pointer"
+              >
+                Заменить локальную
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: My Projects Manager */}
+      <ProjectsModal
+        open={projectsModalOpen}
+        initialTab={projectsModalTab}
+        projects={workspace.projects}
+        activeProjectId={activeProject.id}
+        activeProjectSyncStatus={activeProjectSyncStatus}
+        googleUserEmail={googleUser?.email ?? null}
+        hasDriveToken={hasDriveToken}
+        isSigningInDrive={isSigningInDrive}
+        isSyncingDrive={isUploadingDrive}
+        driveFiles={driveFiles}
+        isLoadingDriveFiles={isLoadingDriveFiles}
+        driveFilesError={driveFilesError}
+        openingDriveFileId={openingDriveFileId}
+        onClose={() => setProjectsModalOpen(false)}
+        onOpenProject={handleSelectProject}
+        onCreateProject={(name) => handleCreateProject(name)}
+        onRenameProject={handleRenameProject}
+        onDeleteProject={deleteProjectById}
+        onExportProject={(project) => void handleExportProject(project)}
+        onImportProjectFile={(file) => void importProjectFromFile(file)}
+        onTriggerImportDialog={() => fileInputRef.current?.click()}
+        onGoogleSignIn={() => void handleGoogleSignIn()}
+        onGoogleSignOut={() => void handleGoogleSignOut()}
+        onSyncActiveProject={handleSyncDriveClick}
+        onRefreshDriveFiles={() => void fetchDriveFiles()}
+        onOpenDriveFile={(file) => void handleOpenDriveFile(file)}
+      />
+
+      {/* Modal: Confirm Project Deletion (from quick dropdown) */}
+      {projectToDelete && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-project-title"
+          className="fixed inset-0 z-50 bg-zinc-950/30 flex items-center justify-center p-4"
+        >
+          <div className="w-full max-w-sm bg-white border border-zinc-200 rounded-xl shadow-xl p-6 space-y-5">
+            <div>
+              <h2 id="delete-project-title" className="text-base font-semibold text-zinc-950">
+                Удалить проект «{projectToDelete.name}»?
+              </h2>
+              <p className="mt-1.5 text-sm text-zinc-600 leading-relaxed">
+                Все доски внутри этого проекта ({formatBoardCount(projectToDelete.boards.length)})
+                будут безвозвратно удалены из локального хранилища браузера.
+              </p>
+            </div>
+
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setProjectToDelete(null)}
+                className="h-9 px-3.5 rounded-md text-sm text-zinc-600 hover:text-zinc-900 hover:bg-zinc-100 transition-colors cursor-pointer"
+              >
+                Отмена
+              </button>
+              <button
+                type="button"
+                onClick={confirmDeleteProject}
+                className="h-9 px-4 rounded-md bg-red-600 hover:bg-red-700 text-sm font-medium text-white transition-colors cursor-pointer"
+              >
+                Удалить
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Quiet Offline Status */}
+      <OfflineIndicator />
+
+      {/* Quiet Toast Feedback */}
+      {toast && (
+        <div
+          role="status"
+          className={`fixed bottom-4 right-4 z-50 max-w-sm rounded-lg border px-3.5 py-2.5 shadow-md text-sm flex items-center gap-3 ${
+            toast.tone === 'error'
+              ? 'bg-red-50 border-red-200 text-red-900'
+              : 'bg-white border-zinc-200 text-zinc-900'
+          }`}
+        >
+          <span>{toast.text}</span>
+          {toast.linkUrl && toast.linkLabel && (
+            <a
+              href={toast.linkUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="text-blue-600 hover:underline font-medium whitespace-nowrap shrink-0"
+            >
+              {toast.linkLabel}
+            </a>
+          )}
+          <button
+            type="button"
+            onClick={() => setToast(null)}
+            aria-label="Закрыть уведомление"
+            className="text-zinc-400 hover:text-zinc-700 shrink-0 cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}

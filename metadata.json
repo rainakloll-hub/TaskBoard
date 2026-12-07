@@ -1,0 +1,6 @@
+{
+  "name": "Лист",
+  "description": "Минималистичное веб-приложение-доска с проектами, бесконечным вертикальным листом, сохранением на ПК и выгрузкой в Google Диск.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
