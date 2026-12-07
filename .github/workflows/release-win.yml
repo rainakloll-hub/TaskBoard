@@ -42,7 +42,7 @@ jobs:
           while ($numericParts.Count -lt 4) { $numericParts += '0' }
           $fileVersion = ($numericParts[0..3] -join '.')
 
-         $makensis = (Get-Command makensis -ErrorAction SilentlyContinue).Source
+          $makensis = (Get-Command makensis -ErrorAction SilentlyContinue).Source
           if (-not $makensis -and (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) {
             $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
           }
