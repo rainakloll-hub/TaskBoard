@@ -42,14 +42,16 @@ jobs:
           while ($numericParts.Count -lt 4) { $numericParts += '0' }
           $fileVersion = ($numericParts[0..3] -join '.')
 
-          $makensis = (Get-Command makensis -ErrorAction SilentlyContinue).Source
+         $makensis = (Get-Command makensis -ErrorAction SilentlyContinue).Source
+          if (-not $makensis -and (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) {
+            $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
+          }
           if (-not $makensis) {
-            $candidate = "C:\Program Files (x86)\NSIS\makensis.exe"
-            if (Test-Path $candidate) {
-              $makensis = $candidate
-            } else {
-              throw "makensis.exe not found on Windows runner"
-            }
+            choco install nsis -y --no-progress
+            $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
+          }
+          if (-not (Test-Path $makensis)) {
+            throw "makensis.exe not found on Windows runner"
           }
 
           $distDir = (Resolve-Path "dist-electron").Path
