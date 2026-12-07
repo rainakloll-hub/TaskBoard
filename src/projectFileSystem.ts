@@ -32,6 +32,40 @@ export interface DesktopWriteResult {
   code?: 'FOLDER_NOT_FOUND' | 'FOLDER_NOT_AUTHORIZED';
 }
 
+export type DesktopUpdateStatus =
+  | 'idle'
+  | 'checking'
+  | 'available'
+  | 'not-available'
+  | 'downloading'
+  | 'downloaded'
+  | 'error';
+
+export interface DesktopUpdateState {
+  status: DesktopUpdateStatus;
+  currentVersion: string;
+  availableVersion?: string;
+  progress?: number;
+  transferredBytes?: number;
+  totalBytes?: number;
+  message?: string;
+  isPackaged: boolean;
+  checkedAt?: number;
+}
+
+export interface DesktopVersionResult {
+  ok: boolean;
+  version?: string;
+  isPackaged?: boolean;
+  error?: string;
+}
+
+export interface DesktopUpdateActionResult {
+  ok: boolean;
+  state?: DesktopUpdateState;
+  error?: string;
+}
+
 export interface ListDesktopBridge {
   isElectron: true;
   getAutosaveDir: () => Promise<DesktopPathResult>;
@@ -59,6 +93,11 @@ export interface ListDesktopBridge {
     error?: string;
   }>;
   cancelGoogleSignIn?: () => Promise<{ ok: boolean }>;
+  getAppVersion?: () => Promise<DesktopVersionResult>;
+  getUpdateState?: () => Promise<DesktopUpdateActionResult>;
+  checkForUpdates?: () => Promise<DesktopUpdateActionResult>;
+  installUpdate?: () => Promise<{ ok: boolean; error?: string }>;
+  onUpdateStatus?: (callback: (state: DesktopUpdateState) => void) => () => void;
 }
 
 interface WebDirectoryHandleLike {

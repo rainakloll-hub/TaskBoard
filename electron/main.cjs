@@ -6,6 +6,7 @@ const http = require('http');
 const path = require('path');
 const { pathToFileURL } = require('url');
 const { app, BrowserWindow, dialog, ipcMain, net, protocol, shell } = require('electron');
+const { setupAppUpdater } = require('./updater.cjs');
 
 const APP_SCHEME = 'app';
 const APP_HOST = 'list.local';
@@ -1085,70 +1086,20 @@ app.on('second-instance', () => {
   mainWindow.focus();
 });
 
-let updatePromptShown = false;
-
-function setupAutoUpdater() {
-  if (!app.isPackaged) {
-    return;
-  }
-
-  let autoUpdater;
-  try {
-    ({ autoUpdater } = require('electron-updater'));
-  } catch {
-    return;
-  }
-
-  autoUpdater.autoDownload = true;
-  autoUpdater.autoInstallOnAppQuit = true;
-
-  autoUpdater.on('error', () => {
-    // Ignore transient network or offline errors silently
-  });
-
-  autoUpdater.on('update-downloaded', async (info) => {
-    if (updatePromptShown) return;
-    updatePromptShown = true;
-
-    const versionLabel = info && info.version ? ` (${info.version})` : '';
-    try {
-      const result = await dialog.showMessageBox(mainWindow ?? undefined, {
-        type: 'info',
-        title: 'Обновление «Лист»',
-        message: `Доступна новая версия приложения${versionLabel}`,
-        detail:
-          'Обновление уже скачано. Перезапустить «Лист» сейчас для установки? Ваши проекты сохранятся.',
-        buttons: ['Перезапустить и обновить', 'Позже'],
-        defaultId: 0,
-        cancelId: 1,
-        noLink: true,
-      });
-
-      if (result.response === 0) {
-        autoUpdater.quitAndInstall(false, true);
-      }
-    } catch {
-      // If user closes dialog or window is unavailable, autoInstallOnAppQuit handles it on exit
-    }
-  });
-
-  const checkQuietly = () => {
-    void autoUpdater.checkForUpdates().catch(() => {});
-  };
-
-  setTimeout(checkQuietly, 3000);
-  const intervalId = setInterval(checkQuietly, 4 * 60 * 60 * 1000);
-  intervalId.unref?.();
-}
-
 app.whenReady().then(() => {
   app.userAgentFallback = buildCleanChromeUserAgent(app.userAgentFallback);
   ensureAutosaveDirSync();
   loadAllowedFoldersMap();
   registerAppProtocol();
   registerIpcHandlers();
+  setupAppUpdater({
+    app,
+    ipcMain,
+    dialog,
+    getMainWindow: () => mainWindow,
+    isTrustedIpcEvent,
+  });
   createMainWindow();
-  setupAutoUpdater();
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {

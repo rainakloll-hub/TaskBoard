@@ -22,8 +22,7 @@
     },
     "files": [
       "dist/**/*",
-      "electron/main.cjs",
-      "electron/preload.cjs",
+      "electron/*.cjs",
       "firebase-applet-config.json",
       "package.json",
       "!node_modules/{@firebase,firebase,vite,@tailwindcss,lightningcss,lightningcss-*,@rolldown,rolldown,@vitejs,lucide-react,motion,react,react-dom,@google,express,dotenv}/**/*"
@@ -46,11 +45,13 @@
       "icon": "public/pwa-512x512.png"
     },
     "nsis": {
-      "oneClick": false,
-      "allowToChangeInstallationDirectory": true,
+      "oneClick": true,
+      "perMachine": false,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
-      "shortcutName": "Лист"
+      "shortcutName": "Лист",
+      "runAfterFinish": true,
+      "artifactName": "List-Setup-${version}.exe"
     }
   },
   "dependencies": {

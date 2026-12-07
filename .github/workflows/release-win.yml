@@ -32,3 +32,59 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: npx electron-builder --win --publish always
+
+      - name: Build web installer (List-WebSetup.exe)
+        shell: pwsh
+        run: |
+          $pkg = Get-Content -Raw "package.json" | ConvertFrom-Json
+          $appVersion = $pkg.version
+          $numericParts = @((($appVersion -split '[-+]')[0]) -split '\.')
+          while ($numericParts.Count -lt 4) { $numericParts += '0' }
+          $fileVersion = ($numericParts[0..3] -join '.')
+
+          $makensis = (Get-Command makensis -ErrorAction SilentlyContinue).Source
+          if (-not $makensis) {
+            $candidate = "C:\Program Files (x86)\NSIS\makensis.exe"
+            if (Test-Path $candidate) {
+              $makensis = $candidate
+            } else {
+              throw "makensis.exe not found on Windows runner"
+            }
+          }
+
+          $distDir = (Resolve-Path "dist-electron").Path
+          $outFile = Join-Path $distDir "List-WebSetup.exe"
+          $nsisArgs = @(
+            "/INPUTCHARSET", "UTF8",
+            "/DGITHUB_REPO=${{ github.repository }}",
+            "/DAPP_VERSION=$appVersion",
+            "/DFILE_VERSION=$fileVersion",
+            "/DOUT_FILE=$outFile"
+          )
+
+          $iconCandidate = Get-ChildItem -Path $distDir -Filter "*.ico" -Recurse -Force -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($iconCandidate) {
+            $nsisArgs += "/DICON_FILE=$($iconCandidate.FullName)"
+          }
+
+          $nsisArgs += "electron\installer\web-setup.nsi"
+          & $makensis @nsisArgs
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+
+      - name: Upload web installer to GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $pkg = Get-Content -Raw "package.json" | ConvertFrom-Json
+          $releaseTag = "v$($pkg.version)"
+          if ("${{ github.ref_type }}" -eq "tag" -and "${{ github.ref_name }}") {
+            gh release view "${{ github.ref_name }}" *> $null
+            if ($LASTEXITCODE -eq 0) {
+              $releaseTag = "${{ github.ref_name }}"
+            }
+          }
+          gh release upload "$releaseTag" "dist-electron/List-WebSetup.exe" --clobber
+

@@ -19,6 +19,7 @@ import {
   readBlobAsDataUrl,
   THUMBNAIL_MAX_SIZE,
 } from './BoardThumbnailCropModal';
+import { AppUpdateButton } from './AppUpdateButton';
 
 const BOARD_DRAG_MIME = 'application/x-listboard-board';
 
@@ -573,6 +574,8 @@ export const BoardsSidebar: React.FC<BoardsSidebarProps> = ({
             </button>
           </div>
         )}
+
+        <AppUpdateButton />
       </aside>
 
       {/* Interactive Crop Modal when clipboard image exceeds icon size */}

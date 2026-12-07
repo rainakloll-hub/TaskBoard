@@ -14,4 +14,20 @@ contextBridge.exposeInMainWorld('listDesktop', {
     ipcRenderer.invoke('list:write-project-to-folder', payload),
   signInWithGoogle: (payload) => ipcRenderer.invoke('list:google-sign-in', payload),
   cancelGoogleSignIn: () => ipcRenderer.invoke('list:google-sign-in-cancel'),
+  getAppVersion: () => ipcRenderer.invoke('list:get-app-version'),
+  getUpdateState: () => ipcRenderer.invoke('list:updater-get-state'),
+  checkForUpdates: () => ipcRenderer.invoke('list:updater-check'),
+  installUpdate: () => ipcRenderer.invoke('list:updater-install'),
+  onUpdateStatus: (callback) => {
+    if (typeof callback !== 'function') {
+      return () => {};
+    }
+    const listener = (_event, state) => {
+      callback(state);
+    };
+    ipcRenderer.on('list:updater-status', listener);
+    return () => {
+      ipcRenderer.removeListener('list:updater-status', listener);
+    };
+  },
 });
