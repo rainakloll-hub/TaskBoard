@@ -1,9 +1,10 @@
 {
   "name": "react-example",
   "private": true,
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Минималистичное приложение-доска с проектами, бесконечным вертикальным листом и офлайн-работой.",
   "author": "Лист",
+  "repository": "https://github.com/rainakloll-hub/TaskBoard",
   "type": "module", 
   "main": "electron/main.cjs",
   "scripts": {
@@ -30,6 +31,8 @@
     "publish": [
       {
         "provider": "github",
+        "owner": "rainakloll-hub",
+        "repo": "TaskBoard",
         "releaseType": "release"
       }
     ],
