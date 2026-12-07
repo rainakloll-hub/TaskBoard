@@ -1,7 +1,7 @@
 {
   "name": "react-example",
   "private": true,
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "Минималистичное приложение-доска с проектами, бесконечным вертикальным листом и офлайн-работой.",
   "author": "Лист",
   "repository": "https://github.com/rainakloll-hub/TaskBoard",
@@ -54,6 +54,7 @@
       "createStartMenuShortcut": true,
       "shortcutName": "Лист",
       "runAfterFinish": true,
+      "differentialPackage": false,
       "artifactName": "List-Setup-${version}.exe"
     }
   },

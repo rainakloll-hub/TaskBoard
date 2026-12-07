@@ -640,6 +640,7 @@ export const formatGoogleSignInError = (error: unknown): FormattedGoogleSignInEr
 
     case 'auth/external-browser-failed':
     case 'auth/loopback-server-failed':
+    case 'auth/loopback-port-busy':
       return {
         code: rawCode,
         rawMessage,

@@ -18,6 +18,8 @@ const MAX_PROJECT_JSON_BYTES = 200 * 1024 * 1024;
 const WINDOWS_RESERVED_NAME_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
 const GOOGLE_CLIENT_ID_RE = /^[0-9]+-[a-z0-9_.-]+\.apps\.googleusercontent\.com$/i;
 const GOOGLE_AUTH_TIMEOUT_MS = 3 * 60 * 1000;
+// Authorized JavaScript origins registered on the Firebase/Google Web OAuth client
+const GOOGLE_AUTH_LOOPBACK_PORTS = [5000, 80];
 const DRIVE_FILE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
 
 protocol.registerSchemesAsPrivileged([
@@ -41,6 +43,7 @@ if (!hasSingleInstanceLock) {
 let mainWindow = null;
 let allowedFoldersMap = null;
 let activeGoogleAuthSession = null;
+let lastLoopbackCleanupPromise = Promise.resolve();
 
 function buildCleanChromeUserAgent(rawUa) {
   const fallbackChrome = process.versions.chrome || '134.0.0.0';
@@ -65,13 +68,113 @@ function focusMainWindow() {
   mainWindow.focus();
 }
 
-function buildLoopbackAuthHtml({ clientId, scopes, nonce, port }) {
+function formatLoopbackOrigin(port) {
+  return port === 80 ? 'http://localhost' : `http://localhost:${port}`;
+}
+
+function closeHttpServerAsync(server) {
+  if (!server) return Promise.resolve();
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      resolve();
+    };
+    const fallbackTimer = setTimeout(finish, 400);
+    try {
+      server.once('close', () => {
+        clearTimeout(fallbackTimer);
+        finish();
+      });
+      server.close(() => {
+        clearTimeout(fallbackTimer);
+        finish();
+      });
+      server.closeAllConnections?.();
+    } catch {
+      clearTimeout(fallbackTimer);
+      finish();
+    }
+  });
+}
+
+function listenServerOnce(server, listenOptions) {
+  return new Promise((resolve, reject) => {
+    const onError = (err) => {
+      server.off('listening', onListening);
+      reject(err);
+    };
+    const onListening = () => {
+      server.off('error', onError);
+      resolve();
+    };
+    server.once('error', onError);
+    server.once('listening', onListening);
+    server.listen(listenOptions);
+  });
+}
+
+async function bindAuthorizedLoopbackPort(requestHandler) {
+  const errors = [];
+
+  for (const candidatePort of GOOGLE_AUTH_LOOPBACK_PORTS) {
+    const ipv4Server = http.createServer(requestHandler);
+    try {
+      await listenServerOnce(ipv4Server, { port: candidatePort, host: '127.0.0.1' });
+    } catch (err) {
+      await closeHttpServerAsync(ipv4Server);
+      errors.push({
+        port: candidatePort,
+        code: err && err.code ? err.code : 'ERR',
+        message: err instanceof Error ? err.message : String(err),
+      });
+      continue;
+    }
+
+    let ipv6Server = http.createServer(requestHandler);
+    try {
+      await listenServerOnce(ipv6Server, { port: candidatePort, host: '::1', ipv6Only: true });
+    } catch (err) {
+      await closeHttpServerAsync(ipv6Server);
+      ipv6Server = null;
+      const code = err && err.code ? err.code : '';
+      // If another app occupies [::1]:port, browsers resolving "localhost" to ::1 would hit it -> try next port
+      if (code === 'EADDRINUSE' || code === 'EACCES') {
+        await closeHttpServerAsync(ipv4Server);
+        errors.push({
+          port: candidatePort,
+          code,
+          message: err instanceof Error ? err.message : String(err),
+        });
+        continue;
+      }
+      // EAFNOSUPPORT / EADDRNOTAVAIL means IPv6 loopback is unavailable -> IPv4 alone is sufficient
+    }
+
+    ipv4Server.on('error', () => {});
+    if (ipv6Server) {
+      ipv6Server.on('error', () => {});
+    }
+
+    return { port: candidatePort, ipv4Server, ipv6Server };
+  }
+
+  const detail = errors.map((e) => `:${e.port} (${e.code})`).join(', ');
+  const error = new Error(
+    `Локальные порты для входа через Google (5000 и 80) заняты или недоступны (${detail}). Освободите порт 5000 и повторите вход.`
+  );
+  error.code = 'auth/loopback-port-busy';
+  throw error;
+}
+
+function buildLoopbackAuthHtml({ clientId, scopes, nonce, origin }) {
   const safeConfigJson = JSON.stringify({
     clientId,
     scope: scopes.join(' '),
     driveScope: DRIVE_FILE_SCOPE,
     nonce,
-    callbackUrl: `http://localhost:${port}/callback`,
+    callbackUrl: `${origin}/callback`,
   }).replace(/</g, '\\u003c');
 
   return `<!doctype html>
@@ -354,13 +457,14 @@ function cancelActiveGoogleAuth(reasonCode = 'auth/user-cancelled', reasonMessag
   return true;
 }
 
-function startLoopbackGoogleAuth({ oAuthClientId, scopes }) {
+async function startLoopbackGoogleAuth({ oAuthClientId, scopes }) {
   cancelActiveGoogleAuth('auth/cancelled-popup-request', 'Предыдущий запрос входа в Google заменён новым.');
+  await lastLoopbackCleanupPromise;
 
   return new Promise((resolve) => {
     const nonce = crypto.randomBytes(24).toString('hex');
     let settled = false;
-    let port = 0;
+    let origin = '';
     let ipv4Server = null;
     let ipv6Server = null;
     let timeoutId = null;
@@ -370,24 +474,15 @@ function startLoopbackGoogleAuth({ oAuthClientId, scopes }) {
         clearTimeout(timeoutId);
         timeoutId = null;
       }
-      if (ipv4Server) {
-        try {
-          ipv4Server.close();
-          ipv4Server.closeAllConnections?.();
-        } catch {
-          // Ignore server close errors
-        }
-        ipv4Server = null;
-      }
-      if (ipv6Server) {
-        try {
-          ipv6Server.close();
-          ipv6Server.closeAllConnections?.();
-        } catch {
-          // Ignore server close errors
-        }
-        ipv6Server = null;
-      }
+      const s4 = ipv4Server;
+      const s6 = ipv6Server;
+      ipv4Server = null;
+      ipv6Server = null;
+      const cleanup = Promise.all([closeHttpServerAsync(s4), closeHttpServerAsync(s6)]).then(
+        () => undefined
+      );
+      lastLoopbackCleanupPromise = cleanup;
+      return cleanup;
     };
 
     const finish = (result) => {
@@ -396,18 +491,19 @@ function startLoopbackGoogleAuth({ oAuthClientId, scopes }) {
       if (activeGoogleAuthSession && activeGoogleAuthSession.nonce === nonce) {
         activeGoogleAuthSession = null;
       }
-      cleanupServers();
+      void cleanupServers();
       resolve(result);
     };
 
     const handleHttpRequest = (req, res) => {
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
       res.setHeader('X-Content-Type-Options', 'nosniff');
-      res.setHeader('Referrer-Policy', 'no-referrer');
+      res.setHeader('Referrer-Policy', 'no-referrer-when-downgrade');
+      res.setHeader('Connection', 'close');
 
       let reqUrl;
       try {
-        reqUrl = new URL(req.url || '/', `http://localhost:${port}`);
+        reqUrl = new URL(req.url || '/', origin || 'http://localhost');
       } catch {
         res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
         res.end('Bad Request');
@@ -424,7 +520,7 @@ function startLoopbackGoogleAuth({ oAuthClientId, scopes }) {
           clientId: oAuthClientId,
           scopes,
           nonce,
-          port,
+          origin,
         });
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
         res.end(html);
@@ -432,8 +528,7 @@ function startLoopbackGoogleAuth({ oAuthClientId, scopes }) {
       }
 
       if (req.method === 'POST' && reqUrl.pathname === '/callback') {
-        const expectedOrigin = `http://localhost:${port}`;
-        if (req.headers.origin && req.headers.origin !== expectedOrigin) {
+        if (req.headers.origin && req.headers.origin !== origin) {
           res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
           res.end(JSON.stringify({ ok: false }));
           return;
@@ -497,60 +592,49 @@ function startLoopbackGoogleAuth({ oAuthClientId, scopes }) {
       res.end('Not Found');
     };
 
-    ipv4Server = http.createServer(handleHttpRequest);
-    ipv4Server.on('error', (err) => {
-      finish({
-        ok: false,
-        code: 'auth/loopback-server-failed',
-        error: `Не удалось запустить локальный сервер авторизации: ${err.message}`,
-      });
-    });
+    bindAuthorizedLoopbackPort(handleHttpRequest)
+      .then((bound) => {
+        if (settled) {
+          void closeHttpServerAsync(bound.ipv4Server);
+          void closeHttpServerAsync(bound.ipv6Server);
+          return;
+        }
 
-    ipv4Server.listen(0, '127.0.0.1', () => {
-      const addr = ipv4Server.address();
-      if (!addr || typeof addr === 'string') {
+        ipv4Server = bound.ipv4Server;
+        ipv6Server = bound.ipv6Server;
+        origin = formatLoopbackOrigin(bound.port);
+        activeGoogleAuthSession = { nonce, finish };
+
+        timeoutId = setTimeout(() => {
+          finish({
+            ok: false,
+            code: 'auth/timeout',
+            error: 'Время ожидания входа в браузере истекло (3 мин). Попробуйте войти снова.',
+          });
+        }, GOOGLE_AUTH_TIMEOUT_MS);
+
+        const authPageUrl = `${origin}/auth?nonce=${encodeURIComponent(nonce)}`;
+        shell.openExternal(authPageUrl).catch((openErr) => {
+          finish({
+            ok: false,
+            code: 'auth/external-browser-failed',
+            error:
+              openErr instanceof Error
+                ? `Не удалось открыть системный браузер: ${openErr.message}`
+                : 'Не удалось открыть системный браузер для входа в Google.',
+          });
+        });
+      })
+      .catch((bindErr) => {
         finish({
           ok: false,
-          code: 'auth/loopback-server-failed',
-          error: 'Не удалось определить локальный порт для входа через Google.',
-        });
-        return;
-      }
-      port = addr.port;
-
-      // Also listen on IPv6 loopback [::1] on the exact same port so Windows "localhost" resolves immediately
-      try {
-        ipv6Server = http.createServer(handleHttpRequest);
-        ipv6Server.on('error', () => {
-          ipv6Server = null;
-        });
-        ipv6Server.listen({ port, host: '::1', ipv6Only: true });
-      } catch {
-        ipv6Server = null;
-      }
-
-      activeGoogleAuthSession = { nonce, finish };
-
-      timeoutId = setTimeout(() => {
-        finish({
-          ok: false,
-          code: 'auth/timeout',
-          error: 'Время ожидания входа в браузере истекло (3 мин). Попробуйте войти снова.',
-        });
-      }, GOOGLE_AUTH_TIMEOUT_MS);
-
-      const authPageUrl = `http://localhost:${port}/auth?nonce=${encodeURIComponent(nonce)}`;
-      shell.openExternal(authPageUrl).catch((openErr) => {
-        finish({
-          ok: false,
-          code: 'auth/external-browser-failed',
+          code: (bindErr && bindErr.code) || 'auth/loopback-server-failed',
           error:
-            openErr instanceof Error
-              ? `Не удалось открыть системный браузер: ${openErr.message}`
-              : 'Не удалось открыть системный браузер для входа в Google.',
+            bindErr instanceof Error
+              ? bindErr.message
+              : 'Не удалось запустить локальный сервер авторизации Google.',
         });
       });
-    });
   });
 }
 
