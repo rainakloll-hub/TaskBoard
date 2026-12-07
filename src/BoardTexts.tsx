@@ -267,6 +267,7 @@ export const useBoardTextInteraction = ({
   sheetWidth,
   sheetHeight,
   onSelectText,
+  onStartEditText,
   onCommitTextTransform,
   onRequestExpandSheet,
 }: {
@@ -277,6 +278,7 @@ export const useBoardTextInteraction = ({
   sheetWidth: number;
   sheetHeight: number;
   onSelectText: (textId: string | null) => void;
+  onStartEditText: (textId: string | null) => void;
   onCommitTextTransform: (textId: string, nextGeom: TextGeometry) => void;
   onRequestExpandSheet?: (minHeight: number) => void;
 }) => {
@@ -287,6 +289,8 @@ export const useBoardTextInteraction = ({
   const draftGeomRef = useRef<{ id: string; geom: TextGeometry } | null>(null);
   draftGeomRef.current = draftGeom;
 
+  const activeToolRef = useRef(activeTool);
+  activeToolRef.current = activeTool;
   const sheetWidthRef = useRef(sheetWidth);
   sheetWidthRef.current = sheetWidth;
   const sheetHeightRef = useRef(sheetHeight);
@@ -367,9 +371,16 @@ export const useBoardTextInteraction = ({
 
       if (commit && state.moved && finalDraft && finalDraft.id === state.textId) {
         onCommitTextTransform(state.textId, finalDraft.geom);
+      } else if (
+        commit &&
+        !state.moved &&
+        state.mode === 'drag' &&
+        activeToolRef.current === 'text'
+      ) {
+        onStartEditText(state.textId);
       }
     },
-    [onCommitTextTransform]
+    [onCommitTextTransform, onStartEditText]
   );
 
   useEffect(() => {
@@ -423,6 +434,7 @@ export const useBoardTextInteraction = ({
       // Let double-click pass through cleanly to enter edit mode without starting a drag
       if (e.detail >= 2) {
         onSelectText(item.id);
+        onStartEditText(item.id);
         return;
       }
 
@@ -443,7 +455,7 @@ export const useBoardTextInteraction = ({
         moved: false,
       };
     },
-    [activeTool, editingTextId, onSelectText]
+    [activeTool, editingTextId, onSelectText, onStartEditText]
   );
 
   const startResizeTextWidth = useCallback(
@@ -500,6 +512,7 @@ interface BoardTextTileProps {
   interactive: boolean;
   onPointerDown: (e: React.PointerEvent<HTMLDivElement>, item: TextItem) => void;
   onDoubleClick: (item: TextItem) => void;
+  onDraftChange: (textId: string, draftContent: string) => void;
   onCommitContent: (textId: string, nextContent: string, exitEditing: boolean) => void;
   onMeasureSelectedHeight?: (height: number) => void;
   onRequestExpandSheet?: (minHeight: number) => void;
@@ -513,6 +526,7 @@ const BoardTextTile: React.FC<BoardTextTileProps> = React.memo(
     interactive,
     onPointerDown,
     onDoubleClick,
+    onDraftChange,
     onCommitContent,
     onMeasureSelectedHeight,
     onRequestExpandSheet,
@@ -524,24 +538,21 @@ const BoardTextTile: React.FC<BoardTextTileProps> = React.memo(
     draftContentRef.current = draftContent;
     const itemRef = useRef(item);
     itemRef.current = item;
-    const isEditingRef = useRef(isEditing);
     const wasEditingRef = useRef(isEditing);
-    isEditingRef.current = isEditing;
 
-    // Commit draft cleanly if editing is exited externally (e.g. clicking "Готово" or switching tool)
+    // Sync local draft and notify parent ref whenever entering edit mode
     useEffect(() => {
-      if (wasEditingRef.current && !isEditing) {
-        if (draftContentRef.current !== itemRef.current.content) {
-          onCommitContent(itemRef.current.id, draftContentRef.current, false);
-        }
-      } else if (!wasEditingRef.current && isEditing) {
+      if (!wasEditingRef.current && isEditing) {
+        draftContentRef.current = itemRef.current.content;
         setDraftContent(itemRef.current.content);
+        onDraftChange(itemRef.current.id, itemRef.current.content);
       }
       wasEditingRef.current = isEditing;
-    }, [isEditing, onCommitContent]);
+    }, [isEditing, onDraftChange]);
 
     // Sync local draft when item.content changes externally (e.g. Undo/Redo)
     useEffect(() => {
+      draftContentRef.current = item.content;
       setDraftContent(item.content);
     }, [item.content]);
 
@@ -572,15 +583,6 @@ const BoardTextTile: React.FC<BoardTextTileProps> = React.memo(
       observer.observe(node);
       return () => observer.disconnect();
     }, [isSelected, item.width, item.fontSize, item.lineHeight, draftContent, onMeasureSelectedHeight, onRequestExpandSheet]);
-
-    // Flush uncommitted draft on unmount if still editing (e.g. board switch)
-    useEffect(() => {
-      return () => {
-        if (isEditingRef.current && draftContentRef.current !== itemRef.current.content) {
-          onCommitContent(itemRef.current.id, draftContentRef.current, false);
-        }
-      };
-    }, [onCommitContent]);
 
     const typographyStyle: React.CSSProperties = {
       fontFamily: getFontFamilyCss(item.fontFamily),
@@ -644,29 +646,34 @@ const BoardTextTile: React.FC<BoardTextTileProps> = React.memo(
               aria-label="Редактирование текста на доске"
               placeholder="Введите текст…"
               value={draftContent}
-              onChange={(e) => setDraftContent(e.target.value)}
+              onChange={(e) => {
+                const nextValue = e.target.value;
+                draftContentRef.current = nextValue;
+                onDraftChange(item.id, nextValue);
+                setDraftContent(nextValue);
+              }}
               onPointerDown={(e) => e.stopPropagation()}
               onKeyDown={(e) => {
                 if (e.key === 'Escape') {
                   e.preventDefault();
                   e.stopPropagation();
-                  onCommitContent(item.id, draftContent, true);
+                  onCommitContent(itemRef.current.id, draftContentRef.current, true);
                 } else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
                   e.preventDefault();
                   e.stopPropagation();
-                  onCommitContent(item.id, draftContent, true);
+                  onCommitContent(itemRef.current.id, draftContentRef.current, true);
                 }
               }}
               onBlur={(e) => {
                 const nextFocused = e.relatedTarget as HTMLElement | null;
                 if (nextFocused && nextFocused.closest('[data-text-toolbar="true"]')) {
                   // Persist typed text while keeping block selected/editing when interacting with formatting controls
-                  if (draftContent !== item.content) {
-                    onCommitContent(item.id, draftContent, false);
+                  if (draftContentRef.current !== itemRef.current.content) {
+                    onCommitContent(itemRef.current.id, draftContentRef.current, false);
                   }
                   return;
                 }
-                onCommitContent(item.id, draftContent, true);
+                onCommitContent(itemRef.current.id, draftContentRef.current, true);
               }}
               style={typographyStyle}
               className="col-start-1 row-start-1 w-full h-full resize-none overflow-hidden bg-transparent border-0 outline-none px-3 py-2 whitespace-pre-wrap placeholder:text-zinc-400/75"
@@ -700,6 +707,7 @@ export const BoardTextsLayer: React.FC<{
   interactive: boolean;
   onTextPointerDown: (e: React.PointerEvent<HTMLDivElement>, item: TextItem) => void;
   onTextDoubleClick: (item: TextItem) => void;
+  onTextDraftChange: (textId: string, draftContent: string) => void;
   onCommitContent: (textId: string, nextContent: string, exitEditing: boolean) => void;
   onMeasureSelectedHeight: (height: number) => void;
   onRequestExpandSheet?: (minHeight: number) => void;
@@ -710,6 +718,7 @@ export const BoardTextsLayer: React.FC<{
   interactive,
   onTextPointerDown,
   onTextDoubleClick,
+  onTextDraftChange,
   onCommitContent,
   onMeasureSelectedHeight,
   onRequestExpandSheet,
@@ -730,6 +739,7 @@ export const BoardTextsLayer: React.FC<{
           interactive={interactive}
           onPointerDown={onTextPointerDown}
           onDoubleClick={onTextDoubleClick}
+          onDraftChange={onTextDraftChange}
           onCommitContent={onCommitContent}
           onMeasureSelectedHeight={
             item.id === selectedTextId ? onMeasureSelectedHeight : undefined

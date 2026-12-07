@@ -1,0 +1,17 @@
+'use strict';
+
+const { contextBridge, ipcRenderer } = require('electron');
+
+contextBridge.exposeInMainWorld('listDesktop', {
+  isElectron: true,
+  getAutosaveDir: () => ipcRenderer.invoke('list:get-autosave-dir'),
+  openAutosaveDir: () => ipcRenderer.invoke('list:open-autosave-dir'),
+  openFolder: (dirPath) => ipcRenderer.invoke('list:open-folder', dirPath),
+  selectProjectFolder: (defaultPath) =>
+    ipcRenderer.invoke('list:select-project-folder', defaultPath),
+  writeAutosave: (payload) => ipcRenderer.invoke('list:write-autosave', payload),
+  writeProjectToFolder: (payload) =>
+    ipcRenderer.invoke('list:write-project-to-folder', payload),
+  signInWithGoogle: (payload) => ipcRenderer.invoke('list:google-sign-in', payload),
+  cancelGoogleSignIn: () => ipcRenderer.invoke('list:google-sign-in-cancel'),
+});

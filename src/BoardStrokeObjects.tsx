@@ -1,0 +1,1324 @@
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { ArrowDown, ArrowUp, RotateCw, Trash2 } from 'lucide-react';
+import {
+  computeDraggedTransform,
+  computeResizedTransform,
+  computeRotatedAngle,
+  formatRotationDeg,
+  getCornerResizeCursorClass,
+  getRotatedImageBounds,
+  getRotateHandleWorldPoint,
+  ImageTransform,
+  MIN_STROKE_BOX_SIZE,
+  normalizeRotationDeg,
+  pickRotateHandleSide,
+  ResizeCorner,
+  RotatedBounds,
+  RotateHandleSide,
+  roundCoord,
+} from './imageTransformGeometry';
+
+/* ───────────────────────── Stroke Object Types ───────────────────────── */
+
+export type BrushType = 'pen' | 'marker' | 'highlighter' | 'eraser';
+
+export interface StrokePoint {
+  x: number;
+  y: number;
+}
+
+export type StrokeTransform = ImageTransform;
+
+export interface StrokeItem {
+  id: string;
+  points: StrokePoint[];
+  color: string;
+  width: number;
+  tool?: BrushType;
+  opacity?: number;
+  transform?: StrokeTransform;
+}
+
+export interface StrokeBaseBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface CachedStrokeMetrics {
+  baseBox: StrokeBaseBox;
+  transform: StrokeTransform;
+  isIdentity: boolean;
+  worldBounds: RotatedBounds;
+  sx: number;
+  sy: number;
+  sWidth: number;
+  cos: number;
+  sin: number;
+  baseCenterX: number;
+  baseCenterY: number;
+}
+
+const DEG_TO_RAD = Math.PI / 180;
+
+const createStrokeFragmentId = (): string =>
+  `stk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+
+export const isSelectableStroke = (stroke: StrokeItem): boolean =>
+  (stroke.tool ?? 'pen') !== 'eraser' && stroke.points.length > 0;
+
+/* ───────────────────────── Cached Stroke Geometry & World Transform ───────────────────────── */
+
+const strokeMetricsCache = new WeakMap<StrokeItem, CachedStrokeMetrics>();
+
+export const invalidateStrokeMetrics = (stroke: StrokeItem): void => {
+  strokeMetricsCache.delete(stroke);
+};
+
+export const getStrokeBaseBox = (
+  points: StrokePoint[],
+  strokeWidth: number
+): StrokeBaseBox => {
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+
+  for (let i = 0; i < points.length; i += 1) {
+    const pt = points[i];
+    if (pt.x < minX) minX = pt.x;
+    if (pt.x > maxX) maxX = pt.x;
+    if (pt.y < minY) minY = pt.y;
+    if (pt.y > maxY) maxY = pt.y;
+  }
+
+  if (!Number.isFinite(minX) || !Number.isFinite(minY)) {
+    return { x: 0, y: 0, width: MIN_STROKE_BOX_SIZE, height: MIN_STROKE_BOX_SIZE };
+  }
+
+  const pad = Math.max(4, (strokeWidth || 3) / 2 + 2);
+  const visMinX = minX - pad;
+  const visMaxX = maxX + pad;
+  const visMinY = minY - pad;
+  const visMaxY = maxY + pad;
+
+  const cx = (visMinX + visMaxX) / 2;
+  const cy = (visMinY + visMaxY) / 2;
+
+  const width = roundCoord(Math.max(MIN_STROKE_BOX_SIZE, visMaxX - visMinX));
+  const height = roundCoord(Math.max(MIN_STROKE_BOX_SIZE, visMaxY - visMinY));
+  const x = roundCoord(cx - width / 2);
+  const y = roundCoord(cy - height / 2);
+
+  return { x, y, width, height };
+};
+
+export const getStrokeMetrics = (stroke: StrokeItem): CachedStrokeMetrics => {
+  const cached = strokeMetricsCache.get(stroke);
+  if (cached) return cached;
+
+  const baseBox = getStrokeBaseBox(stroke.points, stroke.width);
+  const rawTransform = stroke.transform;
+  const rotation = rawTransform ? normalizeRotationDeg(rawTransform.rotation) : 0;
+
+  const transform: StrokeTransform = rawTransform
+    ? {
+        x: rawTransform.x,
+        y: rawTransform.y,
+        width: Math.max(MIN_STROKE_BOX_SIZE, rawTransform.width),
+        height: Math.max(MIN_STROKE_BOX_SIZE, rawTransform.height),
+        rotation,
+      }
+    : {
+        x: baseBox.x,
+        y: baseBox.y,
+        width: baseBox.width,
+        height: baseBox.height,
+        rotation: 0,
+      };
+
+  const isIdentity =
+    !rawTransform ||
+    (transform.x === baseBox.x &&
+      transform.y === baseBox.y &&
+      transform.width === baseBox.width &&
+      transform.height === baseBox.height &&
+      rotation === 0);
+
+  const sx = baseBox.width > 0 ? transform.width / baseBox.width : 1;
+  const sy = baseBox.height > 0 ? transform.height / baseBox.height : 1;
+  const sWidth = Math.sqrt(Math.max(0.01, sx * sy));
+
+  const rad = rotation * DEG_TO_RAD;
+  const cos = rotation === 0 ? 1 : Math.cos(rad);
+  const sin = rotation === 0 ? 0 : Math.sin(rad);
+
+  const worldBounds = getRotatedImageBounds(transform);
+
+  const metrics: CachedStrokeMetrics = {
+    baseBox,
+    transform,
+    isIdentity,
+    worldBounds,
+    sx,
+    sy,
+    sWidth,
+    cos,
+    sin,
+    baseCenterX: baseBox.x + baseBox.width / 2,
+    baseCenterY: baseBox.y + baseBox.height / 2,
+  };
+
+  strokeMetricsCache.set(stroke, metrics);
+  return metrics;
+};
+
+export const applyStrokeTransformToContext = (
+  ctx: CanvasRenderingContext2D,
+  metrics: CachedStrokeMetrics
+): void => {
+  if (metrics.isIdentity) return;
+  ctx.translate(metrics.worldBounds.centerX, metrics.worldBounds.centerY);
+  if (metrics.transform.rotation !== 0) {
+    ctx.rotate(metrics.transform.rotation * DEG_TO_RAD);
+  }
+  ctx.scale(metrics.sx, metrics.sy);
+  ctx.translate(-metrics.baseCenterX, -metrics.baseCenterY);
+};
+
+/* ───────────────────────── Fast Hit-Testing in World Coordinates ───────────────────────── */
+
+const pointToSegmentDistanceSq = (
+  px: number,
+  py: number,
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number
+): number => {
+  const abx = bx - ax;
+  const aby = by - ay;
+  const lenSq = abx * abx + aby * aby;
+  if (lenSq <= 1e-8) {
+    const dx = px - ax;
+    const dy = py - ay;
+    return dx * dx + dy * dy;
+  }
+  let t = ((px - ax) * abx + (py - ay) * aby) / lenSq;
+  if (t < 0) t = 0;
+  else if (t > 1) t = 1;
+  const projX = ax + t * abx;
+  const projY = ay + t * aby;
+  const dx = px - projX;
+  const dy = py - projY;
+  return dx * dx + dy * dy;
+};
+
+const toWorldX = (m: CachedStrokeMetrics, px: number, py: number): number => {
+  if (m.isIdentity) return px;
+  const lx = (px - m.baseCenterX) * m.sx;
+  const ly = (py - m.baseCenterY) * m.sy;
+  return m.worldBounds.centerX + lx * m.cos - ly * m.sin;
+};
+
+const toWorldY = (m: CachedStrokeMetrics, px: number, py: number): number => {
+  if (m.isIdentity) return py;
+  const lx = (px - m.baseCenterX) * m.sx;
+  const ly = (py - m.baseCenterY) * m.sy;
+  return m.worldBounds.centerY + lx * m.sin + ly * m.cos;
+};
+
+export const hitTestSingleStroke = (
+  stroke: StrokeItem,
+  boardX: number,
+  boardY: number,
+  extraTolerancePx = 7
+): boolean => {
+  if (!isSelectableStroke(stroke)) return false;
+
+  const m = getStrokeMetrics(stroke);
+  const worldHalfWidth = (Math.max(1, stroke.width || 3) * m.sWidth) / 2;
+  const hitRadius = Math.max(8, worldHalfWidth + extraTolerancePx);
+
+  if (
+    boardX < m.worldBounds.minX - hitRadius ||
+    boardX > m.worldBounds.maxX + hitRadius ||
+    boardY < m.worldBounds.minY - hitRadius ||
+    boardY > m.worldBounds.maxY + hitRadius
+  ) {
+    return false;
+  }
+
+  const hitRadiusSq = hitRadius * hitRadius;
+  const pts = stroke.points;
+  const len = pts.length;
+
+  let prevX = toWorldX(m, pts[0].x, pts[0].y);
+  let prevY = toWorldY(m, pts[0].x, pts[0].y);
+
+  if (len === 1) {
+    const dx = boardX - prevX;
+    const dy = boardY - prevY;
+    return dx * dx + dy * dy <= hitRadiusSq;
+  }
+
+  for (let i = 1; i < len; i += 1) {
+    const currX = toWorldX(m, pts[i].x, pts[i].y);
+    const currY = toWorldY(m, pts[i].x, pts[i].y);
+    if (pointToSegmentDistanceSq(boardX, boardY, prevX, prevY, currX, currY) <= hitRadiusSq) {
+      return true;
+    }
+    prevX = currX;
+    prevY = currY;
+  }
+
+  return false;
+};
+
+export const hitTestStrokesAtPoint = (
+  strokes: StrokeItem[],
+  boardX: number,
+  boardY: number
+): StrokeItem | null => {
+  for (let i = strokes.length - 1; i >= 0; i -= 1) {
+    const stroke = strokes[i];
+    if (hitTestSingleStroke(stroke, boardX, boardY)) {
+      return stroke;
+    }
+  }
+  return null;
+};
+
+export const isPointInsideStrokeBox = (
+  stroke: StrokeItem,
+  boardX: number,
+  boardY: number
+): boolean => {
+  if (!isSelectableStroke(stroke)) return false;
+  const m = getStrokeMetrics(stroke);
+  const dx = boardX - m.worldBounds.centerX;
+  const dy = boardY - m.worldBounds.centerY;
+  const localX = dx * m.cos + dy * m.sin;
+  const localY = -dx * m.sin + dy * m.cos;
+  return (
+    Math.abs(localX) <= m.transform.width / 2 &&
+    Math.abs(localY) <= m.transform.height / 2
+  );
+};
+
+/* ───────────────────────── Vector Eraser Stroke Splitter ───────────────────────── */
+
+const computeChainLength = (pts: StrokePoint[]): number => {
+  let total = 0;
+  for (let i = 1; i < pts.length; i += 1) {
+    total += Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y);
+  }
+  return total;
+};
+
+export const eraseStrokesByPath = (
+  strokes: StrokeItem[],
+  eraserPoints: StrokePoint[],
+  eraserWidth: number
+): { strokes: StrokeItem[]; changed: boolean } => {
+  if (eraserPoints.length === 0 || strokes.length === 0) {
+    return { strokes, changed: false };
+  }
+
+  const eraserRadius = Math.max(1, eraserWidth) / 2;
+  let eMinX = Infinity;
+  let eMaxX = -Infinity;
+  let eMinY = Infinity;
+  let eMaxY = -Infinity;
+
+  for (let i = 0; i < eraserPoints.length; i += 1) {
+    const p = eraserPoints[i];
+    if (p.x < eMinX) eMinX = p.x;
+    if (p.x > eMaxX) eMaxX = p.x;
+    if (p.y < eMinY) eMinY = p.y;
+    if (p.y > eMaxY) eMaxY = p.y;
+  }
+
+  const distSqToEraser = (wx: number, wy: number): number => {
+    if (eraserPoints.length === 1) {
+      const dx = wx - eraserPoints[0].x;
+      const dy = wy - eraserPoints[0].y;
+      return dx * dx + dy * dy;
+    }
+    let best = Infinity;
+    for (let i = 0; i < eraserPoints.length - 1; i += 1) {
+      const a = eraserPoints[i];
+      const b = eraserPoints[i + 1];
+      const dSq = pointToSegmentDistanceSq(wx, wy, a.x, a.y, b.x, b.y);
+      if (dSq < best) best = dSq;
+    }
+    return best;
+  };
+
+  let changed = false;
+  const nextStrokes: StrokeItem[] = [];
+
+  for (let idx = 0; idx < strokes.length; idx += 1) {
+    const stroke = strokes[idx];
+    if (!isSelectableStroke(stroke)) {
+      nextStrokes.push(stroke);
+      continue;
+    }
+
+    const m = getStrokeMetrics(stroke);
+    const worldWidth = Math.max(1, roundCoord((stroke.width || 3) * m.sWidth));
+    const cutRadius = eraserRadius + Math.min(4, worldWidth * 0.25);
+
+    if (
+      m.worldBounds.maxX < eMinX - cutRadius ||
+      m.worldBounds.minX > eMaxX + cutRadius ||
+      m.worldBounds.maxY < eMinY - cutRadius ||
+      m.worldBounds.minY > eMaxY + cutRadius
+    ) {
+      nextStrokes.push(stroke);
+      continue;
+    }
+
+    const srcPts = stroke.points;
+
+    // Single-point dot stroke
+    if (srcPts.length === 1) {
+      const wx = toWorldX(m, srcPts[0].x, srcPts[0].y);
+      const wy = toWorldY(m, srcPts[0].x, srcPts[0].y);
+      const dotCutR = eraserRadius + worldWidth * 0.45;
+      if (distSqToEraser(wx, wy) <= dotCutR * dotCutR) {
+        changed = true;
+      } else {
+        nextStrokes.push(stroke);
+      }
+      continue;
+    }
+
+    const cutRadiusSq = cutRadius * cutRadius;
+    const isErased = (wx: number, wy: number): boolean =>
+      distSqToEraser(wx, wy) <= cutRadiusSq;
+
+    const bisectBoundary = (keptPt: StrokePoint, erasedPt: StrokePoint): StrokePoint => {
+      let loX = keptPt.x;
+      let loY = keptPt.y;
+      let hiX = erasedPt.x;
+      let hiY = erasedPt.y;
+      for (let iter = 0; iter < 4; iter += 1) {
+        const mx = (loX + hiX) * 0.5;
+        const my = (loY + hiY) * 0.5;
+        if (isErased(mx, my)) {
+          hiX = mx;
+          hiY = my;
+        } else {
+          loX = mx;
+          loY = my;
+        }
+      }
+      return { x: roundCoord(loX), y: roundCoord(loY) };
+    };
+
+    const stepLen = Math.max(2, Math.min(5, eraserRadius * 0.35));
+    const boxMinX = eMinX - cutRadius;
+    const boxMaxX = eMaxX + cutRadius;
+    const boxMinY = eMinY - cutRadius;
+    const boxMaxY = eMaxY + cutRadius;
+
+    const chains: StrokePoint[][] = [];
+    let currentChain: StrokePoint[] = [];
+    let strokeModified = false;
+
+    const pushUnique = (chain: StrokePoint[], pt: StrokePoint) => {
+      const last = chain[chain.length - 1];
+      if (!last || last.x !== pt.x || last.y !== pt.y) {
+        chain.push(pt);
+      }
+    };
+
+    const firstWorld: StrokePoint = {
+      x: toWorldX(m, srcPts[0].x, srcPts[0].y),
+      y: toWorldY(m, srcPts[0].x, srcPts[0].y),
+    };
+    let prevPt = firstWorld;
+    let prevErased = isErased(firstWorld.x, firstWorld.y);
+
+    if (!prevErased) {
+      currentChain.push({ x: roundCoord(firstWorld.x), y: roundCoord(firstWorld.y) });
+    } else {
+      strokeModified = true;
+    }
+
+    for (let i = 0; i < srcPts.length - 1; i += 1) {
+      const a = prevPt;
+      const b: StrokePoint = {
+        x: toWorldX(m, srcPts[i + 1].x, srcPts[i + 1].y),
+        y: toWorldY(m, srcPts[i + 1].x, srcPts[i + 1].y),
+      };
+
+      const segMinX = a.x < b.x ? a.x : b.x;
+      const segMaxX = a.x > b.x ? a.x : b.x;
+      const segMinY = a.y < b.y ? a.y : b.y;
+      const segMaxY = a.y > b.y ? a.y : b.y;
+
+      // Fast skip when entire segment sits outside the eraser AABB
+      if (
+        !prevErased &&
+        (segMaxX < boxMinX || segMinX > boxMaxX || segMaxY < boxMinY || segMinY > boxMaxY)
+      ) {
+        pushUnique(currentChain, { x: roundCoord(b.x), y: roundCoord(b.y) });
+        prevPt = b;
+        prevErased = false;
+        continue;
+      }
+
+      const segLen = Math.hypot(b.x - a.x, b.y - a.y);
+      const steps = Math.max(1, Math.ceil(segLen / stepLen));
+
+      for (let s = 1; s <= steps; s += 1) {
+        const currPt: StrokePoint =
+          s === steps
+            ? b
+            : {
+                x: a.x + ((b.x - a.x) * s) / steps,
+                y: a.y + ((b.y - a.y) * s) / steps,
+              };
+        const currErased = isErased(currPt.x, currPt.y);
+
+        if (!prevErased && !currErased) {
+          if (s === steps) {
+            pushUnique(currentChain, { x: roundCoord(b.x), y: roundCoord(b.y) });
+          }
+        } else if (!prevErased && currErased) {
+          strokeModified = true;
+          const cutPt = bisectBoundary(prevPt, currPt);
+          pushUnique(currentChain, cutPt);
+          if (currentChain.length > 0) {
+            chains.push(currentChain);
+            currentChain = [];
+          }
+        } else if (prevErased && !currErased) {
+          strokeModified = true;
+          const cutPt = bisectBoundary(currPt, prevPt);
+          currentChain = [cutPt];
+          if (s === steps) {
+            pushUnique(currentChain, { x: roundCoord(b.x), y: roundCoord(b.y) });
+          }
+        } else {
+          strokeModified = true;
+        }
+
+        prevPt = currPt;
+        prevErased = currErased;
+      }
+    }
+
+    if (currentChain.length > 0) {
+      chains.push(currentChain);
+    }
+
+    if (!strokeModified) {
+      nextStrokes.push(stroke);
+      continue;
+    }
+
+    changed = true;
+
+    const validChains = chains.filter(
+      (chain) => chain.length >= 2 && computeChainLength(chain) >= 1.2
+    );
+
+    for (let c = 0; c < validChains.length; c += 1) {
+      nextStrokes.push({
+        id: validChains.length === 1 ? stroke.id : createStrokeFragmentId(),
+        points: validChains[c],
+        color: stroke.color,
+        width: worldWidth,
+        tool: stroke.tool ?? 'pen',
+        opacity: stroke.opacity,
+      });
+    }
+  }
+
+  return { strokes: changed ? nextStrokes : strokes, changed };
+};
+
+/* ───────────────────────── Stroke Object Interaction Hook ───────────────────────── */
+
+interface StrokeInteractionState {
+  mode: 'drag' | 'resize' | 'rotate';
+  strokeId: string;
+  pointerId: number;
+  surfaceEl: HTMLElement | null;
+  fallbackSurfaceLeft: number;
+  fallbackSurfaceTop: number;
+  startBoardX: number;
+  startBoardY: number;
+  startClientX: number;
+  startClientY: number;
+  lastClientX: number;
+  lastClientY: number;
+  shiftKey: boolean;
+  initialTransform: StrokeTransform;
+  corner?: ResizeCorner;
+  startPointerAngleDeg?: number;
+  lastValidRotationDeg?: number;
+  moved: boolean;
+}
+
+const resolveBoardPoint = (
+  surfaceEl: HTMLElement | null,
+  fallbackLeft: number,
+  fallbackTop: number,
+  clientX: number,
+  clientY: number
+): { x: number; y: number } => {
+  if (surfaceEl) {
+    const rect = surfaceEl.getBoundingClientRect();
+    return {
+      x: clientX - rect.left,
+      y: clientY - rect.top,
+    };
+  }
+  return {
+    x: clientX - fallbackLeft,
+    y: clientY - fallbackTop,
+  };
+};
+
+export const useBoardStrokeInteraction = ({
+  strokes,
+  selectedStrokeId,
+  activeTool,
+  sheetWidth,
+  sheetHeight,
+  onSelectStroke,
+  onCommitStrokeTransform,
+  onRequestExpandSheet,
+}: {
+  strokes: StrokeItem[];
+  selectedStrokeId: string | null;
+  activeTool: 'cursor' | 'brush' | 'text';
+  sheetWidth: number;
+  sheetHeight: number;
+  onSelectStroke: (strokeId: string | null) => void;
+  onCommitStrokeTransform: (strokeId: string, nextTransform: StrokeTransform) => void;
+  onRequestExpandSheet?: (minHeight: number) => void;
+}) => {
+  const [draftTransform, setDraftTransform] = useState<{
+    id: string;
+    transform: StrokeTransform;
+  } | null>(null);
+  const [resizeModeHint, setResizeModeHint] = useState<'proportional' | 'free' | null>(null);
+  const [isRotating, setIsRotating] = useState(false);
+  const [rotateSnapHint, setRotateSnapHint] = useState(false);
+  const [lockedRotateSide, setLockedRotateSide] = useState<RotateHandleSide | null>(null);
+
+  const interactionRef = useRef<StrokeInteractionState | null>(null);
+  const draftTransformRef = useRef<{ id: string; transform: StrokeTransform } | null>(null);
+  draftTransformRef.current = draftTransform;
+
+  const sheetWidthRef = useRef(sheetWidth);
+  sheetWidthRef.current = sheetWidth;
+  const sheetHeightRef = useRef(sheetHeight);
+  sheetHeightRef.current = sheetHeight;
+
+  const applyInteractionAt = useCallback(
+    (clientX: number, clientY: number, shiftKey: boolean) => {
+      const state = interactionRef.current;
+      if (!state) return;
+
+      state.lastClientX = clientX;
+      state.lastClientY = clientY;
+      state.shiftKey = shiftKey;
+
+      if (state.mode === 'rotate') {
+        setRotateSnapHint(shiftKey);
+      }
+
+      const clientDx = clientX - state.startClientX;
+      const clientDy = clientY - state.startClientY;
+
+      const boardPt = resolveBoardPoint(
+        state.surfaceEl,
+        state.fallbackSurfaceLeft,
+        state.fallbackSurfaceTop,
+        clientX,
+        clientY
+      );
+      const dx = boardPt.x - state.startBoardX;
+      const dy = boardPt.y - state.startBoardY;
+
+      const allowImmediateSnap =
+        state.mode === 'rotate' &&
+        shiftKey &&
+        normalizeRotationDeg(Math.round(state.initialTransform.rotation / 15) * 15) !==
+          state.initialTransform.rotation;
+
+      if (
+        !state.moved &&
+        !allowImmediateSnap &&
+        Math.abs(clientDx) < 2 &&
+        Math.abs(clientDy) < 2 &&
+        Math.abs(dx) < 2 &&
+        Math.abs(dy) < 2
+      ) {
+        return;
+      }
+      state.moved = true;
+
+      let nextTransform: StrokeTransform;
+      if (state.mode === 'drag') {
+        nextTransform = computeDraggedTransform(
+          state.initialTransform,
+          dx,
+          dy,
+          sheetWidthRef.current
+        );
+      } else if (state.mode === 'resize') {
+        setResizeModeHint(shiftKey ? 'free' : 'proportional');
+        nextTransform = computeResizedTransform(
+          state.initialTransform,
+          state.corner!,
+          dx,
+          dy,
+          shiftKey,
+          MIN_STROKE_BOX_SIZE
+        );
+      } else {
+        const centerX = state.initialTransform.x + state.initialTransform.width / 2;
+        const centerY = state.initialTransform.y + state.initialTransform.height / 2;
+        const nextRotation = computeRotatedAngle({
+          centerX,
+          centerY,
+          startPointerAngleDeg: state.startPointerAngleDeg ?? -90,
+          initialRotationDeg: state.initialTransform.rotation,
+          pointerX: boardPt.x,
+          pointerY: boardPt.y,
+          fallbackRotationDeg:
+            state.lastValidRotationDeg ?? state.initialTransform.rotation,
+          snapToStep: shiftKey,
+        });
+        state.lastValidRotationDeg = nextRotation;
+        nextTransform = {
+          ...state.initialTransform,
+          rotation: nextRotation,
+        };
+      }
+
+      const nextDraft = { id: state.strokeId, transform: nextTransform };
+      draftTransformRef.current = nextDraft;
+      setDraftTransform(nextDraft);
+
+      const bounds = getRotatedImageBounds(nextTransform);
+      const requiredHeight = Math.ceil(bounds.maxY + 160);
+      if (requiredHeight > sheetHeightRef.current) {
+        onRequestExpandSheet?.(requiredHeight);
+      }
+    },
+    [onRequestExpandSheet]
+  );
+
+  const endInteraction = useCallback(
+    (commit: boolean) => {
+      const state = interactionRef.current;
+      if (!state) return;
+      interactionRef.current = null;
+      setResizeModeHint(null);
+      setIsRotating(false);
+      setRotateSnapHint(false);
+      setLockedRotateSide(null);
+
+      const finalDraft = draftTransformRef.current;
+      draftTransformRef.current = null;
+      setDraftTransform(null);
+
+      if (commit && state.moved && finalDraft && finalDraft.id === state.strokeId) {
+        onCommitStrokeTransform(state.strokeId, finalDraft.transform);
+      }
+    },
+    [onCommitStrokeTransform]
+  );
+
+  useEffect(() => {
+    const handlePointerMove = (e: PointerEvent) => {
+      const state = interactionRef.current;
+      if (!state || e.pointerId !== state.pointerId) return;
+      e.preventDefault();
+      applyInteractionAt(e.clientX, e.clientY, e.shiftKey);
+    };
+
+    const handlePointerUp = (e: PointerEvent) => {
+      const state = interactionRef.current;
+      if (!state || e.pointerId !== state.pointerId) return;
+      endInteraction(true);
+    };
+
+    const handlePointerCancel = (e: PointerEvent) => {
+      const state = interactionRef.current;
+      if (!state || e.pointerId !== state.pointerId) return;
+      endInteraction(false);
+    };
+
+    const handleShiftToggle = (e: KeyboardEvent) => {
+      const state = interactionRef.current;
+      if (
+        !state ||
+        (state.mode !== 'resize' && state.mode !== 'rotate') ||
+        e.key !== 'Shift'
+      ) {
+        return;
+      }
+      applyInteractionAt(state.lastClientX, state.lastClientY, e.shiftKey);
+    };
+
+    window.addEventListener('pointermove', handlePointerMove, { passive: false });
+    window.addEventListener('pointerup', handlePointerUp);
+    window.addEventListener('pointercancel', handlePointerCancel);
+    window.addEventListener('keydown', handleShiftToggle);
+    window.addEventListener('keyup', handleShiftToggle);
+
+    return () => {
+      window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('pointerup', handlePointerUp);
+      window.removeEventListener('pointercancel', handlePointerCancel);
+      window.removeEventListener('keydown', handleShiftToggle);
+      window.removeEventListener('keyup', handleShiftToggle);
+    };
+  }, [applyInteractionAt, endInteraction]);
+
+  useEffect(() => {
+    if (activeTool !== 'cursor' && interactionRef.current) {
+      endInteraction(false);
+    }
+  }, [activeTool, endInteraction]);
+
+  const captureOriginMetrics = (
+    targetEl: HTMLElement,
+    transform: StrokeTransform,
+    clientX: number,
+    clientY: number
+  ) => {
+    const surfaceEl = targetEl.closest('[data-board-surface="true"]') as HTMLElement | null;
+    let fallbackSurfaceLeft = 0;
+    let fallbackSurfaceTop = 0;
+
+    if (surfaceEl) {
+      const rect = surfaceEl.getBoundingClientRect();
+      fallbackSurfaceLeft = rect.left;
+      fallbackSurfaceTop = rect.top;
+    } else {
+      const boxEl = targetEl.closest(
+        '[data-board-stroke-selection-frame="true"]'
+      ) as HTMLElement | null;
+      if (boxEl) {
+        const boxRect = boxEl.getBoundingClientRect();
+        const boxCenterClientX = boxRect.left + boxRect.width / 2;
+        const boxCenterClientY = boxRect.top + boxRect.height / 2;
+        fallbackSurfaceLeft = boxCenterClientX - (transform.x + transform.width / 2);
+        fallbackSurfaceTop = boxCenterClientY - (transform.y + transform.height / 2);
+      }
+    }
+
+    const startPt = resolveBoardPoint(
+      surfaceEl,
+      fallbackSurfaceLeft,
+      fallbackSurfaceTop,
+      clientX,
+      clientY
+    );
+
+    return {
+      surfaceEl,
+      fallbackSurfaceLeft,
+      fallbackSurfaceTop,
+      startBoardX: startPt.x,
+      startBoardY: startPt.y,
+    };
+  };
+
+  const startDragStroke = useCallback(
+    (e: React.PointerEvent<HTMLElement>, stroke: StrokeItem) => {
+      if (activeTool !== 'cursor') return;
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+
+      e.stopPropagation();
+      e.preventDefault();
+      onSelectStroke(stroke.id);
+
+      const initialTransform = getStrokeMetrics(stroke).transform;
+      const metrics = captureOriginMetrics(
+        e.currentTarget,
+        initialTransform,
+        e.clientX,
+        e.clientY
+      );
+
+      interactionRef.current = {
+        mode: 'drag',
+        strokeId: stroke.id,
+        pointerId: e.pointerId,
+        ...metrics,
+        startClientX: e.clientX,
+        startClientY: e.clientY,
+        lastClientX: e.clientX,
+        lastClientY: e.clientY,
+        shiftKey: e.shiftKey,
+        initialTransform,
+        moved: false,
+      };
+    },
+    [activeTool, onSelectStroke]
+  );
+
+  const startResizeStroke = useCallback(
+    (e: React.PointerEvent<HTMLButtonElement>, stroke: StrokeItem, corner: ResizeCorner) => {
+      if (activeTool !== 'cursor') return;
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+
+      e.stopPropagation();
+      e.preventDefault();
+
+      const initialTransform = getStrokeMetrics(stroke).transform;
+      const metrics = captureOriginMetrics(
+        e.currentTarget,
+        initialTransform,
+        e.clientX,
+        e.clientY
+      );
+
+      interactionRef.current = {
+        mode: 'resize',
+        strokeId: stroke.id,
+        pointerId: e.pointerId,
+        ...metrics,
+        startClientX: e.clientX,
+        startClientY: e.clientY,
+        lastClientX: e.clientX,
+        lastClientY: e.clientY,
+        shiftKey: e.shiftKey,
+        initialTransform,
+        corner,
+        moved: false,
+      };
+      setResizeModeHint(e.shiftKey ? 'free' : 'proportional');
+    },
+    [activeTool]
+  );
+
+  const startRotateStroke = useCallback(
+    (
+      e: React.PointerEvent<HTMLButtonElement>,
+      stroke: StrokeItem,
+      side: RotateHandleSide
+    ) => {
+      if (activeTool !== 'cursor') return;
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+
+      e.stopPropagation();
+      e.preventDefault();
+
+      const initialTransform = getStrokeMetrics(stroke).transform;
+      const metrics = captureOriginMetrics(
+        e.currentTarget,
+        initialTransform,
+        e.clientX,
+        e.clientY
+      );
+      const centerX = initialTransform.x + initialTransform.width / 2;
+      const centerY = initialTransform.y + initialTransform.height / 2;
+      const startPointerAngleDeg =
+        Math.atan2(metrics.startBoardY - centerY, metrics.startBoardX - centerX) *
+        (180 / Math.PI);
+
+      interactionRef.current = {
+        mode: 'rotate',
+        strokeId: stroke.id,
+        pointerId: e.pointerId,
+        ...metrics,
+        startClientX: e.clientX,
+        startClientY: e.clientY,
+        lastClientX: e.clientX,
+        lastClientY: e.clientY,
+        shiftKey: e.shiftKey,
+        initialTransform,
+        startPointerAngleDeg,
+        lastValidRotationDeg: initialTransform.rotation,
+        moved: false,
+      };
+      setLockedRotateSide(side);
+      setIsRotating(true);
+      setRotateSnapHint(e.shiftKey);
+    },
+    [activeTool]
+  );
+
+  const { selectedStroke, selectedDrawableIndex, totalDrawableStrokes, activeTransformStroke } =
+    useMemo(() => {
+      let drawableCount = 0;
+      let foundIndex = -1;
+      let foundStroke: StrokeItem | null = null;
+      let liveStroke: StrokeItem | null = null;
+
+      for (let i = 0; i < strokes.length; i += 1) {
+        const s = strokes[i];
+        if (!isSelectableStroke(s)) continue;
+        const resolved =
+          draftTransform && draftTransform.id === s.id
+            ? { ...s, transform: draftTransform.transform }
+            : s;
+
+        if (draftTransform && draftTransform.id === s.id) {
+          liveStroke = resolved;
+        }
+        if (selectedStrokeId && s.id === selectedStrokeId) {
+          foundStroke = resolved;
+          foundIndex = drawableCount;
+        }
+        drawableCount += 1;
+      }
+
+      return {
+        selectedStroke: foundStroke,
+        selectedDrawableIndex: foundIndex,
+        totalDrawableStrokes: drawableCount,
+        activeTransformStroke: liveStroke,
+      };
+    }, [draftTransform, selectedStrokeId, strokes]);
+
+  return {
+    selectedStroke,
+    selectedDrawableIndex,
+    totalDrawableStrokes,
+    activeTransformStroke,
+    activeTransformStrokeId: draftTransform?.id ?? null,
+    isInteractingStroke: draftTransform !== null,
+    resizeModeHint,
+    isRotating,
+    rotateSnapHint,
+    lockedRotateSide,
+    startDragStroke,
+    startResizeStroke,
+    startRotateStroke,
+  };
+};
+
+/* ───────────────────────── O(1) Live Single-Stroke Transform Layer ───────────────────────── */
+
+export const BoardStrokeLiveTransformLayer: React.FC<{
+  stroke: StrokeItem;
+  sheetWidth: number;
+  sheetHeight: number;
+  scrollTop: number;
+  clientHeight: number;
+  dpr: number;
+  renderStroke: (
+    inkCtx: CanvasRenderingContext2D | null,
+    highlightCtx: CanvasRenderingContext2D | null,
+    stroke: StrokeItem
+  ) => void;
+}> = ({
+  stroke,
+  sheetWidth,
+  sheetHeight,
+  scrollTop,
+  clientHeight,
+  dpr,
+  renderStroke,
+}) => {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const isHighlighter = stroke.tool === 'highlighter';
+
+  const buffer = 320;
+  const layerTop = Math.max(0, Math.floor(scrollTop - buffer));
+  const layerBottom = Math.min(sheetHeight, Math.ceil(scrollTop + clientHeight + buffer));
+  const layerHeight = Math.max(1, layerBottom - layerTop);
+
+  useLayoutEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || sheetWidth <= 0 || layerHeight <= 0) return;
+
+    const backingWidth = Math.max(1, Math.round(sheetWidth * dpr));
+    const backingHeight = Math.max(1, Math.round(layerHeight * dpr));
+
+    if (canvas.width !== backingWidth) canvas.width = backingWidth;
+    if (canvas.height !== backingHeight) canvas.height = backingHeight;
+
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, sheetWidth, layerHeight);
+    ctx.translate(0, -layerTop);
+
+    if (isHighlighter) {
+      renderStroke(null, ctx, stroke);
+    } else {
+      renderStroke(ctx, null, stroke);
+    }
+  }, [dpr, isHighlighter, layerHeight, layerTop, renderStroke, sheetWidth, stroke]);
+
+  return (
+    <canvas
+      ref={canvasRef}
+      aria-hidden="true"
+      style={{
+        position: 'absolute',
+        top: `${layerTop}px`,
+        left: 0,
+        width: `${sheetWidth}px`,
+        height: `${layerHeight}px`,
+        pointerEvents: 'none',
+        display: 'block',
+        zIndex: isHighlighter ? 6 : 5,
+        mixBlendMode: isHighlighter ? 'multiply' : undefined,
+      }}
+    />
+  );
+};
+
+/* ───────────────────────── Active Stroke Selection Frame & Floating Toolbar ───────────────────────── */
+
+const CORNER_HANDLES: Array<{
+  corner: ResizeCorner;
+  positionClass: string;
+  ariaLabel: string;
+}> = [
+  {
+    corner: 'nw',
+    positionClass: '-top-3 -left-3',
+    ariaLabel: 'Изменить размер штриха за верхний левый угол',
+  },
+  {
+    corner: 'ne',
+    positionClass: '-top-3 -right-3',
+    ariaLabel: 'Изменить размер штриха за верхний правый угол',
+  },
+  {
+    corner: 'sw',
+    positionClass: '-bottom-3 -left-3',
+    ariaLabel: 'Изменить размер штриха за нижний левый угол',
+  },
+  {
+    corner: 'se',
+    positionClass: '-bottom-3 -right-3',
+    ariaLabel: 'Изменить размер штриха за нижний правый угол',
+  },
+];
+
+export const BoardStrokeSelectionOverlay: React.FC<{
+  stroke: StrokeItem;
+  layerIndex: number;
+  totalStrokes: number;
+  sheetWidth: number;
+  resizeModeHint: 'proportional' | 'free' | null;
+  isRotating?: boolean;
+  rotateSnapHint?: boolean;
+  lockedRotateSide?: RotateHandleSide | null;
+  onStartResize: (
+    e: React.PointerEvent<HTMLButtonElement>,
+    stroke: StrokeItem,
+    corner: ResizeCorner
+  ) => void;
+  onStartRotate: (
+    e: React.PointerEvent<HTMLButtonElement>,
+    stroke: StrokeItem,
+    side: RotateHandleSide
+  ) => void;
+  onMoveLayer: (strokeId: string, direction: 'forward' | 'backward') => void;
+  onDelete: (strokeId: string) => void;
+}> = ({
+  stroke,
+  layerIndex,
+  totalStrokes,
+  sheetWidth,
+  resizeModeHint,
+  isRotating = false,
+  rotateSnapHint = false,
+  lockedRotateSide = null,
+  onStartResize,
+  onStartRotate,
+  onMoveLayer,
+  onDelete,
+}) => {
+  const metrics = getStrokeMetrics(stroke);
+  const box = metrics.transform;
+  const rotation = normalizeRotationDeg(box.rotation);
+
+  const canMoveBackward = layerIndex > 0;
+  const canMoveForward = layerIndex >= 0 && layerIndex < totalStrokes - 1;
+
+  const handleSide: RotateHandleSide = lockedRotateSide ?? pickRotateHandleSide(box);
+  const bounds = metrics.worldBounds;
+  const handleWorldPt = getRotateHandleWorldPoint(box, handleSide);
+
+  const combinedTop = Math.min(bounds.minY, handleWorldPt.y - 16);
+  const combinedBottom = Math.max(bounds.maxY, handleWorldPt.y + 16);
+  const showToolbarBelow = combinedTop < 52;
+  const toolbarTop = showToolbarBelow ? combinedBottom + 12 : combinedTop - 10;
+
+  const halfBar = Math.min(196, Math.max(0, sheetWidth / 2 - 8));
+  const toolbarCenterX = Math.max(
+    halfBar,
+    Math.min(Math.max(halfBar, sheetWidth - halfBar), bounds.centerX)
+  );
+
+  const rawAngleTipPt = getRotateHandleWorldPoint(box, handleSide, 30);
+  const angleTipX = Math.max(
+    48,
+    Math.min(Math.max(48, sheetWidth - 48), rawAngleTipPt.x)
+  );
+  const angleTipY = Math.max(18, rawAngleTipPt.y);
+
+  return (
+    <div className="absolute inset-0 z-[20] pointer-events-none">
+      {/* Rotated Selection Outline + 4 Corner Resize Handles + Rotation Handle */}
+      <div
+        data-board-stroke-selection-frame="true"
+        style={{
+          left: `${box.x}px`,
+          top: `${box.y}px`,
+          width: `${box.width}px`,
+          height: `${box.height}px`,
+          transform: rotation !== 0 ? `rotate(${rotation}deg)` : undefined,
+          transformOrigin: 'center center',
+        }}
+        className="absolute border-2 border-blue-600 pointer-events-none"
+      >
+        {/* Rotation Handle Stem + Circular Grip */}
+        <div
+          aria-hidden="true"
+          className={`absolute left-1/2 -translate-x-1/2 w-0.5 h-[14px] bg-blue-600 pointer-events-none ${
+            handleSide === 'top' ? '-top-[14px]' : '-bottom-[14px]'
+          }`}
+        />
+        <button
+          type="button"
+          aria-label="Повернуть штрих"
+          title="Потяните для поворота (Shift — шаг 15°)"
+          onPointerDown={(e) => onStartRotate(e, stroke, handleSide)}
+          className={`pointer-events-auto absolute left-1/2 -translate-x-1/2 ${
+            handleSide === 'top' ? '-top-[42px]' : '-bottom-[42px]'
+          } w-8 h-8 flex items-center justify-center ${
+            isRotating ? 'cursor-grabbing' : 'cursor-grab'
+          } focus-visible:outline-none group`}
+        >
+          <span
+            className={`w-6 h-6 rounded-full border-2 border-blue-600 shadow-xs flex items-center justify-center transition-transform ${
+              isRotating
+                ? 'bg-blue-600 text-white scale-110'
+                : 'bg-white text-blue-600 group-hover:scale-110'
+            }`}
+          >
+            <RotateCw className="w-3 h-3" />
+          </span>
+        </button>
+
+        {/* 4 Corner Resize Handles with Rotation-Aware Cursors */}
+        {CORNER_HANDLES.map((handle) => {
+          const cursorClass = getCornerResizeCursorClass(handle.corner, rotation);
+          return (
+            <button
+              key={handle.corner}
+              type="button"
+              aria-label={handle.ariaLabel}
+              title="Потяните для изменения размера (Shift — свободно)"
+              onPointerDown={(e) => onStartResize(e, stroke, handle.corner)}
+              className={`pointer-events-auto absolute ${handle.positionClass} w-6 h-6 flex items-center justify-center ${cursorClass} focus-visible:outline-none group`}
+            >
+              <span className="w-3 h-3 rounded-[3px] bg-white border-2 border-blue-600 shadow-xs transition-transform group-hover:scale-115" />
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Upright Live Angle Readout Badge during Active Rotation */}
+      {isRotating && (
+        <div
+          role="status"
+          aria-live="polite"
+          style={{
+            left: `${angleTipX}px`,
+            top: `${angleTipY}px`,
+            transform: 'translate(-50%, -50%)',
+          }}
+          className="pointer-events-none absolute bg-zinc-900/95 text-white text-[11px] font-medium font-mono-tabular px-2 py-0.5 rounded-md shadow-[0_4px_12px_rgba(0,0,0,0.18)] whitespace-nowrap select-none"
+        >
+          {formatRotationDeg(rotation)}
+          {rotateSnapHint ? ' · 15°' : ''}
+        </div>
+      )}
+
+      {/* Upright Floating Action Bar for Selected Stroke */}
+      {!isRotating && (
+        <div
+          role="toolbar"
+          aria-label="Действия с выбранным штрихом"
+          onPointerDown={(e) => e.stopPropagation()}
+          style={{
+            left: `${toolbarCenterX}px`,
+            top: `${toolbarTop}px`,
+            transform: showToolbarBelow
+              ? 'translateX(-50%)'
+              : 'translate(-50%, -100%)',
+          }}
+          className="pointer-events-auto absolute bg-white/95 backdrop-blur-sm border border-zinc-200 rounded-lg shadow-[0_4px_16px_rgba(0,0,0,0.08)] px-1.5 py-1 flex items-center gap-1 whitespace-nowrap select-none"
+        >
+          <button
+            type="button"
+            disabled={!canMoveBackward}
+            onClick={() => onMoveLayer(stroke.id, 'backward')}
+            title="Переместить штрих назад на слой"
+            aria-label="Переместить штрих назад на слой"
+            className="h-7 px-2 rounded-md inline-flex items-center gap-1 text-xs font-medium text-zinc-700 hover:text-zinc-950 hover:bg-zinc-100 disabled:opacity-35 disabled:pointer-events-none transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <ArrowDown className="w-3.5 h-3.5" />
+            <span>Назад</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={!canMoveForward}
+            onClick={() => onMoveLayer(stroke.id, 'forward')}
+            title="Переместить штрих вперёд на слой"
+            aria-label="Переместить штрих вперёд на слой"
+            className="h-7 px-2 rounded-md inline-flex items-center gap-1 text-xs font-medium text-zinc-700 hover:text-zinc-950 hover:bg-zinc-100 disabled:opacity-35 disabled:pointer-events-none transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <ArrowUp className="w-3.5 h-3.5" />
+            <span>Вперёд</span>
+          </button>
+
+          {totalStrokes > 1 && layerIndex >= 0 && (
+            <span className="px-1 text-[11px] text-zinc-400 font-mono-tabular">
+              {layerIndex + 1}/{totalStrokes}
+            </span>
+          )}
+
+          <div className="w-px h-4 bg-zinc-200 mx-0.5 shrink-0" aria-hidden="true" />
+
+          <span className="px-1.5 text-[11px] text-zinc-500 font-mono-tabular">
+            {Math.round(box.width)}×{Math.round(box.height)}
+            {rotation !== 0 ? ` · ${formatRotationDeg(rotation)}` : ''}
+            {resizeModeHint === 'free'
+              ? ' · свободно'
+              : resizeModeHint === 'proportional'
+              ? ' · пропорц.'
+              : ''}
+          </span>
+
+          <div className="w-px h-4 bg-zinc-200 mx-0.5 shrink-0" aria-hidden="true" />
+
+          <button
+            type="button"
+            onClick={() => onDelete(stroke.id)}
+            title="Удалить штрих (Delete)"
+            aria-label="Удалить штрих"
+            className="h-7 px-2 rounded-md inline-flex items-center gap-1 text-xs font-medium text-zinc-600 hover:text-red-600 hover:bg-red-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+            <span>Удалить</span>
+          </button>
+        </div>
+      )}
+    </div>
+  );
+};

@@ -130,10 +130,11 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({ onInstalled 
           });
         }}
         title="Установить «Лист» как приложение на ПК"
-        className="h-8 px-2.5 rounded-md border border-zinc-200 bg-white hover:bg-zinc-100 disabled:opacity-60 text-zinc-800 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors focus-visible:outline-2 focus-visible:outline-blue-600 cursor-pointer"
+        aria-label="Установить «Лист» как приложение на ПК"
+        className="h-8 px-2 2xl:px-2.5 rounded-md border border-zinc-200 bg-white hover:bg-zinc-100 disabled:opacity-60 text-zinc-800 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors focus-visible:outline-2 focus-visible:outline-blue-600 cursor-pointer"
       >
         <MonitorDown className="w-3.5 h-3.5 text-zinc-600 shrink-0" />
-        <span>Установить на ПК</span>
+        <span className="hidden 2xl:inline">Установить на ПК</span>
       </button>
     );
   }
@@ -145,10 +146,11 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({ onInstalled 
           type="button"
           onClick={() => setShowIOSGuide(true)}
           title="Установить приложение на главный экран"
-          className="h-8 px-2.5 rounded-md border border-zinc-200 bg-white hover:bg-zinc-100 text-zinc-800 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors focus-visible:outline-2 focus-visible:outline-blue-600 cursor-pointer"
+          aria-label="Установить приложение на главный экран"
+          className="h-8 px-2 2xl:px-2.5 rounded-md border border-zinc-200 bg-white hover:bg-zinc-100 text-zinc-800 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors focus-visible:outline-2 focus-visible:outline-blue-600 cursor-pointer"
         >
           <MonitorDown className="w-3.5 h-3.5 text-zinc-600 shrink-0" />
-          <span>Установить</span>
+          <span className="hidden 2xl:inline">Установить</span>
         </button>
 
         {showIOSGuide && (

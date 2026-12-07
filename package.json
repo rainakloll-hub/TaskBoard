@@ -1,10 +1,10 @@
 {
   "name": "react-example",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Минималистичное приложение-доска с проектами, бесконечным вертикальным листом и офлайн-работой.",
   "author": "Лист",
-  "type": "module",
+  "type": "module", 
   "main": "electron/main.cjs",
   "scripts": {
     "dev": "vite --port=3000 --host=0.0.0.0",
@@ -23,6 +23,8 @@
     "files": [
       "dist/**/*",
       "electron/main.cjs",
+      "electron/preload.cjs",
+      "firebase-applet-config.json",
       "package.json",
       "!node_modules/{@firebase,firebase,vite,@tailwindcss,lightningcss,lightningcss-*,@rolldown,rolldown,@vitejs,lucide-react,motion,react,react-dom,@google,express,dotenv}/**/*"
     ],

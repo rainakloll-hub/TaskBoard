@@ -1,6 +1,7 @@
-import { BrushType, StrokeItem } from './BoardCanvas';
+import { BrushType, StrokeItem, StrokeTransform } from './BoardCanvas';
 import { ImageItem, normalizeImage } from './BoardImages';
 import { normalizeTextItem, TextItem } from './BoardTexts';
+import { MIN_STROKE_BOX_SIZE, normalizeRotationDeg, roundCoord } from './imageTransformGeometry';
 
 /* ───────────────────────── Data Structures ───────────────────────── */
 
@@ -13,6 +14,7 @@ export interface BoardData {
 export interface Board {
   id: string;
   name: string;
+  thumbnail?: string;
   sheetHeight: number;
   data: BoardData;
 }
@@ -22,6 +24,7 @@ export interface Project {
   name: string;
   boards: Board[];
   activeBoardId: string;
+  localSaveDir?: string;
   driveFileId?: string;
   driveFileName?: string;
   driveSyncedAt?: string;
@@ -90,9 +93,43 @@ export const createProject = (name: string): Project => {
   };
 };
 
+const normalizeStrokeTransform = (raw: unknown): StrokeTransform | undefined => {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const t = raw as Partial<StrokeTransform>;
+  if (
+    typeof t.x !== 'number' ||
+    !Number.isFinite(t.x) ||
+    typeof t.y !== 'number' ||
+    !Number.isFinite(t.y) ||
+    typeof t.width !== 'number' ||
+    !Number.isFinite(t.width) ||
+    typeof t.height !== 'number' ||
+    !Number.isFinite(t.height)
+  ) {
+    return undefined;
+  }
+
+  return {
+    x: roundCoord(t.x),
+    y: roundCoord(t.y),
+    width: Math.max(MIN_STROKE_BOX_SIZE, roundCoord(t.width)),
+    height: Math.max(MIN_STROKE_BOX_SIZE, roundCoord(t.height)),
+    rotation:
+      typeof t.rotation === 'number' && Number.isFinite(t.rotation)
+        ? normalizeRotationDeg(t.rotation)
+        : 0,
+  };
+};
+
 export const normalizeStroke = (raw: unknown): StrokeItem | null => {
   if (!raw || typeof raw !== 'object') return null;
-  const s = raw as Partial<StrokeItem>;
+  const s = raw as Partial<StrokeItem> & {
+    x?: unknown;
+    y?: unknown;
+    boxWidth?: unknown;
+    boxHeight?: unknown;
+    rotation?: unknown;
+  };
   if (!Array.isArray(s.points) || s.points.length === 0) return null;
 
   const points = s.points
@@ -105,7 +142,7 @@ export const normalizeStroke = (raw: unknown): StrokeItem | null => {
         typeof pt.y === 'number' &&
         Number.isFinite(pt.y)
     )
-    .map((pt) => ({ x: pt.x, y: pt.y }));
+    .map((pt) => ({ x: roundCoord(pt.x), y: roundCoord(pt.y) }));
 
   if (points.length === 0) return null;
 
@@ -114,11 +151,23 @@ export const normalizeStroke = (raw: unknown): StrokeItem | null => {
       ? s.tool
       : 'pen';
 
+  const transform =
+    validTool !== 'eraser'
+      ? normalizeStrokeTransform(s.transform) ??
+        normalizeStrokeTransform({
+          x: s.x,
+          y: s.y,
+          width: s.boxWidth,
+          height: s.boxHeight,
+          rotation: s.rotation,
+        })
+      : undefined;
+
   return {
     id: typeof s.id === 'string' && s.id.trim() ? s.id : createId('stk'),
     points,
     color: typeof s.color === 'string' && s.color.trim() ? s.color : '#18181B',
-    width: typeof s.width === 'number' && Number.isFinite(s.width) ? Math.max(1, s.width) : 3,
+    width: typeof s.width === 'number' && Number.isFinite(s.width) ? Math.max(1, roundCoord(s.width)) : 3,
     tool: validTool,
     opacity:
       typeof s.opacity === 'number' && Number.isFinite(s.opacity)
@@ -126,17 +175,31 @@ export const normalizeStroke = (raw: unknown): StrokeItem | null => {
         : validTool === 'highlighter'
         ? 0.38
         : 1,
+    ...(transform ? { transform } : {}),
   };
+};
+
+const isValidBoardThumbnail = (value: unknown): value is string => {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 500_000) return false;
+  return (
+    trimmed.startsWith('data:image/') ||
+    trimmed.startsWith('https://') ||
+    trimmed.startsWith('http://')
+  );
 };
 
 export const normalizeBoard = (raw: unknown, index: number): Board => {
   const b = (raw && typeof raw === 'object' ? raw : {}) as Partial<Board>;
   const data = (b.data && typeof b.data === 'object' ? b.data : {}) as Partial<BoardData>;
   const rawStrokes = Array.isArray(data.strokes) ? data.strokes : [];
+  const thumbnail = isValidBoardThumbnail(b.thumbnail) ? b.thumbnail.trim() : undefined;
 
   return {
     id: typeof b.id === 'string' && b.id.trim() ? b.id : createId('board'),
     name: typeof b.name === 'string' && b.name.trim() ? b.name.trim() : `Доска ${index + 1}`,
+    ...(thumbnail ? { thumbnail } : {}),
     sheetHeight:
       typeof b.sheetHeight === 'number' && Number.isFinite(b.sheetHeight) && b.sheetHeight >= 600
         ? Math.round(b.sheetHeight)
@@ -182,6 +245,10 @@ export const normalizeProject = (raw: unknown): Project | null => {
     name: p.name.trim(),
     boards,
     activeBoardId,
+    localSaveDir:
+      typeof p.localSaveDir === 'string' && p.localSaveDir.trim()
+        ? p.localSaveDir.trim()
+        : undefined,
     driveFileId: typeof p.driveFileId === 'string' ? p.driveFileId : undefined,
     driveFileName: typeof p.driveFileName === 'string' ? p.driveFileName : undefined,
     driveSyncedAt: typeof p.driveSyncedAt === 'string' ? p.driveSyncedAt : undefined,
@@ -286,11 +353,12 @@ export const buildProjectFileName = (projectName: string): string => {
 };
 
 export const serializeProjectToJson = (project: Project): { fileName: string; json: string } => {
+  const { localSaveDir: _localSaveDir, ...portableProject } = project;
   const payload: ProjectFileEnvelope = {
     formatVersion: 1,
     app: 'list-whiteboard',
     exportedAt: new Date().toISOString(),
-    project,
+    project: portableProject,
   };
   return {
     fileName: buildProjectFileName(project.name),
@@ -508,6 +576,36 @@ export const saveActiveProjectIdToIndexedDb = async (activeProjectId: string): P
   await waitTransaction(tx);
 };
 
+const buildDirHandleMetaKey = (projectId: string): string => `dirHandle:${projectId}`;
+
+export const saveProjectDirHandleToIndexedDb = async (
+  projectId: string,
+  handle: unknown
+): Promise<void> => {
+  const db = await openProjectsDb();
+  const tx = db.transaction([STORE_META], 'readwrite');
+  tx.objectStore(STORE_META).put({ key: buildDirHandleMetaKey(projectId), value: handle });
+  await waitTransaction(tx);
+};
+
+export const loadProjectDirHandleFromIndexedDb = async <T,>(
+  projectId: string
+): Promise<T | null> => {
+  const db = await openProjectsDb();
+  const tx = db.transaction([STORE_META], 'readonly');
+  const record = await requestToPromise<{ key: string; value?: T } | undefined>(
+    tx.objectStore(STORE_META).get(buildDirHandleMetaKey(projectId))
+  );
+  return record?.value ?? null;
+};
+
+export const deleteProjectDirHandleFromIndexedDb = async (projectId: string): Promise<void> => {
+  const db = await openProjectsDb();
+  const tx = db.transaction([STORE_META], 'readwrite');
+  tx.objectStore(STORE_META).delete(buildDirHandleMetaKey(projectId));
+  await waitTransaction(tx);
+};
+
 export const deleteProjectFromIndexedDb = async (
   projectId: string,
   nextActiveProjectId?: string,
@@ -516,12 +614,14 @@ export const deleteProjectFromIndexedDb = async (
   const db = await openProjectsDb();
   const tx = db.transaction([STORE_PROJECTS, STORE_META], 'readwrite');
   const projectsStore = tx.objectStore(STORE_PROJECTS);
+  const metaStore = tx.objectStore(STORE_META);
   projectsStore.delete(projectId);
+  metaStore.delete(buildDirHandleMetaKey(projectId));
   if (replacementProject) {
     projectsStore.put(replacementProject);
   }
   if (nextActiveProjectId) {
-    tx.objectStore(STORE_META).put({ key: META_ACTIVE_PROJECT_KEY, value: nextActiveProjectId });
+    metaStore.put({ key: META_ACTIVE_PROJECT_KEY, value: nextActiveProjectId });
   }
   await waitTransaction(tx);
 };

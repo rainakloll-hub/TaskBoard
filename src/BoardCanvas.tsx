@@ -18,6 +18,7 @@ import {
   BoardImageSelectionOverlay,
   BoardImagesUnderlay,
   ImageItem,
+  ImageTransform,
   useBoardImageInteraction,
 } from './BoardImages';
 import {
@@ -26,24 +27,24 @@ import {
   TextItem,
   useBoardTextInteraction,
 } from './BoardTexts';
+import {
+  applyStrokeTransformToContext,
+  BoardStrokeLiveTransformLayer,
+  BoardStrokeSelectionOverlay,
+  BrushType,
+  getStrokeMetrics,
+  hitTestStrokesAtPoint,
+  invalidateStrokeMetrics,
+  isPointInsideStrokeBox,
+  StrokeItem,
+  StrokePoint,
+  StrokeTransform,
+  useBoardStrokeInteraction,
+} from './BoardStrokeObjects';
 
-/* ───────────────────────── Brush & Stroke Types ───────────────────────── */
+export type { BrushType, StrokeItem, StrokePoint, StrokeTransform };
 
-export type BrushType = 'pen' | 'marker' | 'highlighter' | 'eraser';
-
-export interface StrokePoint {
-  x: number;
-  y: number;
-}
-
-export interface StrokeItem {
-  id: string;
-  points: StrokePoint[];
-  color: string;
-  width: number;
-  tool?: BrushType;
-  opacity?: number;
-}
+/* ───────────────────────── Brush & Stroke Settings ───────────────────────── */
 
 export interface BrushConfig {
   color: string;
@@ -143,26 +144,13 @@ const getMarkerPattern = (
 
 /* ───────────────────────── Smooth Vector Stroke Renderer ───────────────────────── */
 
-const strokeBoundsCache = new WeakMap<StrokeItem, { minY: number; maxY: number }>();
-
 const getStrokeYBounds = (stroke: StrokeItem): { minY: number; maxY: number } => {
-  const cached = strokeBoundsCache.get(stroke);
-  if (cached) return cached;
-
-  let minY = Infinity;
-  let maxY = -Infinity;
-  for (let i = 0; i < stroke.points.length; i += 1) {
-    const y = stroke.points[i].y;
-    if (y < minY) minY = y;
-    if (y > maxY) maxY = y;
-  }
-  const pad = Math.max(4, (stroke.width || 3) * 0.65 + 4);
-  const bounds = {
-    minY: minY === Infinity ? 0 : minY - pad,
-    maxY: maxY === -Infinity ? 0 : maxY + pad,
+  const { worldBounds, sWidth } = getStrokeMetrics(stroke);
+  const pad = Math.max(4, (stroke.width || 3) * sWidth * 0.3 + 4);
+  return {
+    minY: worldBounds.minY - pad,
+    maxY: worldBounds.maxY + pad,
   };
-  strokeBoundsCache.set(stroke, bounds);
-  return bounds;
 };
 
 const drawSmoothPath = (
@@ -222,10 +210,12 @@ const renderStrokeToLayers = (
       : tool === 'highlighter'
       ? 0.38
       : 1;
+  const metrics = tool !== 'eraser' ? getStrokeMetrics(stroke) : null;
 
   if (tool === 'pen') {
-    if (!inkCtx) return;
+    if (!inkCtx || !metrics) return;
     inkCtx.save();
+    applyStrokeTransformToContext(inkCtx, metrics);
     inkCtx.lineCap = 'round';
     inkCtx.lineJoin = 'round';
     inkCtx.lineWidth = width;
@@ -236,24 +226,38 @@ const renderStrokeToLayers = (
     drawSmoothPath(inkCtx, stroke.points, width);
     inkCtx.restore();
   } else if (tool === 'marker') {
-    if (!inkCtx) return;
+    if (!inkCtx || !metrics) return;
     inkCtx.save();
+    applyStrokeTransformToContext(inkCtx, metrics);
     inkCtx.lineCap = 'round';
     inkCtx.lineJoin = 'round';
     inkCtx.lineWidth = width;
     inkCtx.globalCompositeOperation = 'source-over';
 
-    // Pass 1: soft felt/graphite core
+    // Pass 1: soft felt/graphite core (scale shadowBlur with object scale)
     inkCtx.globalAlpha = opacity * 0.34;
     inkCtx.strokeStyle = stroke.color;
     inkCtx.fillStyle = stroke.color;
     inkCtx.shadowColor = stroke.color;
-    inkCtx.shadowBlur = Math.max(0.5, width * 0.14);
+    inkCtx.shadowBlur = Math.max(0.5, width * metrics.sWidth * 0.14);
     drawSmoothPath(inkCtx, stroke.points, width);
 
     // Pass 2: deterministic paper-tooth textured stroke
     inkCtx.shadowBlur = 0;
     const pattern = getMarkerPattern(inkCtx, stroke.color);
+    if (
+      pattern &&
+      !metrics.isIdentity &&
+      typeof pattern.setTransform === 'function' &&
+      typeof DOMMatrix !== 'undefined'
+    ) {
+      pattern.setTransform(
+        new DOMMatrix().scale(
+          1 / Math.max(0.1, metrics.sx),
+          1 / Math.max(0.1, metrics.sy)
+        )
+      );
+    }
     inkCtx.globalAlpha = opacity * 0.86;
     inkCtx.strokeStyle = pattern ?? stroke.color;
     inkCtx.fillStyle = pattern ?? stroke.color;
@@ -261,8 +265,9 @@ const renderStrokeToLayers = (
     inkCtx.restore();
   } else if (tool === 'highlighter') {
     // Rendered on dedicated multiply-blended highlight canvas so text & ink stay crisp and legible
-    if (!highlightCtx) return;
+    if (!highlightCtx || !metrics) return;
     highlightCtx.save();
+    applyStrokeTransformToContext(highlightCtx, metrics);
     highlightCtx.lineCap = 'round';
     highlightCtx.lineJoin = 'round';
     highlightCtx.lineWidth = width;
@@ -273,7 +278,7 @@ const renderStrokeToLayers = (
     drawSmoothPath(highlightCtx, stroke.points, width);
     highlightCtx.restore();
   } else {
-    // Eraser clears both ink and highlighter layers in exact chronological order
+    // Legacy or live eraser clears both ink and highlighter layers
     const eraseOn = (ctx: CanvasRenderingContext2D | null) => {
       if (!ctx) return;
       ctx.save();
@@ -306,6 +311,7 @@ interface CanvasTileProps {
   sheetWidth: number;
   dpr: number;
   strokes: StrokeItem[];
+  hiddenStrokeId?: string | null;
   registerTile: (
     tileIndex: number,
     layer: 'ink' | 'highlight',
@@ -314,7 +320,16 @@ interface CanvasTileProps {
 }
 
 const CanvasTile: React.FC<CanvasTileProps> = React.memo(
-  ({ tileIndex, tileTop, tileHeight, sheetWidth, dpr, strokes, registerTile }) => {
+  ({
+    tileIndex,
+    tileTop,
+    tileHeight,
+    sheetWidth,
+    dpr,
+    strokes,
+    hiddenStrokeId = null,
+    registerTile,
+  }) => {
     const inkCanvasRef = useRef<HTMLCanvasElement | null>(null);
     const highlightCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
@@ -364,11 +379,12 @@ const CanvasTile: React.FC<CanvasTileProps> = React.memo(
       const tileBottom = tileTop + tileHeight;
       for (let i = 0; i < strokes.length; i += 1) {
         const stroke = strokes[i];
+        if (hiddenStrokeId && stroke.id === hiddenStrokeId) continue;
         const bounds = getStrokeYBounds(stroke);
         if (bounds.maxY < tileTop || bounds.minY > tileBottom) continue;
         renderStrokeToLayers(inkCtx, highlightCtx, stroke);
       }
-    }, [dpr, sheetWidth, strokes, tileHeight, tileTop]);
+    }, [dpr, hiddenStrokeId, sheetWidth, strokes, tileHeight, tileTop]);
 
     const baseStyle: React.CSSProperties = {
       position: 'absolute',
@@ -412,6 +428,7 @@ interface BoardCanvasProps {
   strokes: StrokeItem[];
   images: ImageItem[];
   texts: TextItem[];
+  selectedStrokeId: string | null;
   selectedImageId: string | null;
   selectedTextId: string | null;
   editingTextId: string | null;
@@ -420,16 +437,19 @@ interface BoardCanvasProps {
   brushConfig: BrushConfig;
   scrollContainerRef: React.RefObject<HTMLDivElement | null>;
   onCommitStroke: (stroke: StrokeItem) => void;
+  onEraseStrokes: (eraserPoints: StrokePoint[], eraserWidth: number) => void;
+  onSelectStroke: (strokeId: string | null) => void;
+  onCommitStrokeTransform: (strokeId: string, nextTransform: StrokeTransform) => void;
+  onDeleteStroke: (strokeId: string) => void;
+  onMoveStrokeLayer: (strokeId: string, direction: 'forward' | 'backward') => void;
   onSelectImage: (imageId: string | null) => void;
-  onCommitImageTransform: (
-    imageId: string,
-    nextRect: { x: number; y: number; width: number; height: number }
-  ) => void;
+  onCommitImageTransform: (imageId: string, nextTransform: ImageTransform) => void;
   onDeleteImage: (imageId: string) => void;
   onMoveImageLayer: (imageId: string, direction: 'forward' | 'backward') => void;
   onCreateTextAtPoint: (point: { x: number; y: number }, sheetWidth: number) => void;
   onSelectText: (textId: string | null) => void;
   onStartEditText: (textId: string | null) => void;
+  onTextDraftChange: (textId: string, draftContent: string) => void;
   onCommitTextContent: (textId: string, nextContent: string, exitEditing: boolean) => void;
   onCommitTextTransform: (
     textId: string,
@@ -445,6 +465,7 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
   strokes,
   images,
   texts,
+  selectedStrokeId,
   selectedImageId,
   selectedTextId,
   editingTextId,
@@ -453,6 +474,11 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
   brushConfig,
   scrollContainerRef,
   onCommitStroke,
+  onEraseStrokes,
+  onSelectStroke,
+  onCommitStrokeTransform,
+  onDeleteStroke,
+  onMoveStrokeLayer,
   onSelectImage,
   onCommitImageTransform,
   onDeleteImage,
@@ -460,6 +486,7 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
   onCreateTextAtPoint,
   onSelectText,
   onStartEditText,
+  onTextDraftChange,
   onCommitTextContent,
   onCommitTextTransform,
   onDeleteText,
@@ -477,6 +504,9 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
 
   const [sheetWidth, setSheetWidth] = useState<number>(1100);
   const [selectedTextHeight, setSelectedTextHeight] = useState<number>(44);
+  const [hoveredStrokeId, setHoveredStrokeId] = useState<string | null>(null);
+  const hoveredStrokeIdRef = useRef<string | null>(null);
+  hoveredStrokeIdRef.current = hoveredStrokeId;
   const [viewportMetrics, setViewportMetrics] = useState<{
     scrollTop: number;
     clientHeight: number;
@@ -654,6 +684,30 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
     ring.style.opacity = '1';
   };
 
+  const restoreAllTileSnapshots = useCallback(() => {
+    for (const [tileIdx, pairSnap] of snapshotsRef.current.entries()) {
+      const pair = tileCanvasesRef.current.get(tileIdx);
+      if (!pair) continue;
+      if (pairSnap.ink && pair.ink) {
+        const ctx = pair.ink.getContext('2d');
+        if (ctx) {
+          ctx.setTransform(1, 0, 0, 1, 0, 0);
+          ctx.clearRect(0, 0, pair.ink.width, pair.ink.height);
+          ctx.drawImage(pairSnap.ink, 0, 0);
+        }
+      }
+      if (pairSnap.highlight && pair.highlight) {
+        const ctx = pair.highlight.getContext('2d');
+        if (ctx) {
+          ctx.setTransform(1, 0, 0, 1, 0, 0);
+          ctx.clearRect(0, 0, pair.highlight.width, pair.highlight.height);
+          ctx.drawImage(pairSnap.highlight, 0, 0);
+        }
+      }
+    }
+    snapshotsRef.current.clear();
+  }, []);
+
   const toSheetPoint = (clientX: number, clientY: number): StrokePoint => {
     const rect = surfaceRef.current!.getBoundingClientRect();
     return {
@@ -662,21 +716,130 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
     };
   };
 
+  const toRawBoardPoint = (clientX: number, clientY: number): StrokePoint => {
+    const rect = surfaceRef.current!.getBoundingClientRect();
+    return {
+      x: clientX - rect.left,
+      y: clientY - rect.top,
+    };
+  };
+
+  const {
+    selectedStroke,
+    selectedDrawableIndex,
+    totalDrawableStrokes,
+    activeTransformStroke,
+    activeTransformStrokeId,
+    isInteractingStroke,
+    resizeModeHint: strokeResizeModeHint,
+    isRotating: isRotatingStroke,
+    rotateSnapHint: strokeRotateSnapHint,
+    lockedRotateSide: strokeLockedRotateSide,
+    startDragStroke,
+    startResizeStroke,
+    startRotateStroke,
+  } = useBoardStrokeInteraction({
+    strokes,
+    selectedStrokeId,
+    activeTool,
+    sheetWidth,
+    sheetHeight,
+    onSelectStroke,
+    onCommitStrokeTransform,
+    onRequestExpandSheet,
+  });
+
+  const {
+    resolvedImages,
+    selectedImage,
+    selectedIndex,
+    resizeModeHint,
+    isRotating,
+    rotateSnapHint,
+    lockedRotateSide,
+    startDrag,
+    startResize,
+    startRotate,
+  } = useBoardImageInteraction({
+    images,
+    selectedImageId,
+    activeTool,
+    sheetWidth,
+    sheetHeight,
+    onSelectImage,
+    onCommitImageTransform,
+    onRequestExpandSheet,
+  });
+
+  const {
+    resolvedTexts,
+    selectedText,
+    isResizingWidth,
+    startDragText,
+    startResizeTextWidth,
+  } = useBoardTextInteraction({
+    texts,
+    selectedTextId,
+    editingTextId,
+    activeTool,
+    sheetWidth,
+    sheetHeight,
+    onSelectText,
+    onStartEditText,
+    onCommitTextTransform,
+    onRequestExpandSheet,
+  });
+
+  const updateHoveredStrokeSync = useCallback((nextId: string | null) => {
+    if (hoveredStrokeIdRef.current !== nextId) {
+      hoveredStrokeIdRef.current = nextId;
+      setHoveredStrokeId(nextId);
+    }
+  }, []);
+
+  const handleImagePointerDown = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>, image: ImageItem) => {
+      if (
+        activeTool === 'cursor' &&
+        surfaceRef.current &&
+        (e.pointerType !== 'mouse' || e.button === 0)
+      ) {
+        const pt = toRawBoardPoint(e.clientX, e.clientY);
+        const hitStroke = hitTestStrokesAtPoint(strokes, pt.x, pt.y);
+        if (hitStroke) {
+          startDragStroke(e, hitStroke);
+          return;
+        }
+      }
+      startDrag(e, image);
+    },
+    [activeTool, startDrag, startDragStroke, strokes]
+  );
+
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (activeTool === 'cursor') {
       if (e.pointerType === 'mouse' && e.button !== 0) return;
+      if (surfaceRef.current) {
+        const pt = toRawBoardPoint(e.clientX, e.clientY);
+        const hitStroke = hitTestStrokesAtPoint(strokes, pt.x, pt.y);
+        if (hitStroke) {
+          startDragStroke(e, hitStroke);
+          return;
+        }
+        if (selectedStroke && isPointInsideStrokeBox(selectedStroke, pt.x, pt.y)) {
+          startDragStroke(e, selectedStroke);
+          return;
+        }
+      }
+      onSelectStroke(null);
       onSelectImage(null);
       onSelectText(null);
       return;
     }
     if (activeTool === 'text') {
       if (e.pointerType === 'mouse' && e.button !== 0) return;
+      onSelectStroke(null);
       onSelectImage(null);
-      if (editingTextId !== null) {
-        // Clicking empty sheet while editing finishes editing without spawning a second box
-        onSelectText(null);
-        return;
-      }
       e.preventDefault();
       const pt = toSheetPoint(e.clientX, e.clientY);
       onCreateTextAtPoint(pt, sheetWidth);
@@ -687,6 +850,13 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
 
     const surface = surfaceRef.current;
     if (!surface) return;
+
+    if (
+      document.activeElement instanceof HTMLElement &&
+      document.activeElement !== document.body
+    ) {
+      document.activeElement.blur();
+    }
 
     e.preventDefault();
     surface.setPointerCapture(e.pointerId);
@@ -708,6 +878,20 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (activeTool === 'cursor') {
+      if (!isInteractingStroke && e.buttons === 0 && surfaceRef.current) {
+        const target = e.target as HTMLElement | null;
+        if (target?.closest('[data-board-text-id], button, [role="toolbar"]')) {
+          updateHoveredStrokeSync(null);
+        } else {
+          const pt = toRawBoardPoint(e.clientX, e.clientY);
+          const hit = hitTestStrokesAtPoint(strokes, pt.x, pt.y);
+          updateHoveredStrokeSync(hit ? hit.id : null);
+        }
+      }
+      return;
+    }
+
     if (activeTool !== 'brush') return;
 
     if (e.pointerType === 'mouse') {
@@ -740,8 +924,7 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
     }
 
     if (added) {
-      // Invalidate cached Y bounds while the stroke grows
-      strokeBoundsCache.delete(activeStrokeRef.current);
+      invalidateStrokeMetrics(activeStrokeRef.current);
       scheduleLiveDraw();
     }
   };
@@ -761,69 +944,52 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
       if (last && (endPt.x !== last.x || endPt.y !== last.y)) {
         finished.points.push(endPt);
       }
-      strokeBoundsCache.delete(finished);
-      drawLiveStrokeOnTouchedTiles();
+      invalidateStrokeMetrics(finished);
+      if (finished.tool !== 'eraser') {
+        drawLiveStrokeOnTouchedTiles();
+      }
     }
 
     activePointerIdRef.current = null;
     activeStrokeRef.current = null;
-    snapshotsRef.current.clear();
 
-    if (commit) {
-      onCommitStroke({
-        ...finished,
-        points: [...finished.points],
-      });
+    if (!commit) {
+      restoreAllTileSnapshots();
+      return;
     }
+
+    if (finished.tool === 'eraser') {
+      // Revert live pixel preview before applying exact vector splitting so missed erases leave tiles clean
+      restoreAllTileSnapshots();
+      onEraseStrokes([...finished.points], finished.width);
+      return;
+    }
+
+    snapshotsRef.current.clear();
+    onCommitStroke({
+      ...finished,
+      points: [...finished.points],
+    });
   };
 
-  // Clear in-progress stroke if tool switches away mid-drag
+  // Clear in-progress stroke or stroke hover cursor if tool switches
   useEffect(() => {
     if (activeTool !== 'brush') {
+      if (activeStrokeRef.current) {
+        restoreAllTileSnapshots();
+      } else {
+        snapshotsRef.current.clear();
+      }
       activePointerIdRef.current = null;
       activeStrokeRef.current = null;
-      snapshotsRef.current.clear();
       if (cursorRingRef.current) {
         cursorRingRef.current.style.opacity = '0';
       }
     }
-  }, [activeTool]);
-
-  const {
-    resolvedImages,
-    selectedImage,
-    selectedIndex,
-    resizeModeHint,
-    startDrag,
-    startResize,
-  } = useBoardImageInteraction({
-    images,
-    selectedImageId,
-    activeTool,
-    sheetWidth,
-    sheetHeight,
-    onSelectImage,
-    onCommitImageTransform,
-    onRequestExpandSheet,
-  });
-
-  const {
-    resolvedTexts,
-    selectedText,
-    isResizingWidth,
-    startDragText,
-    startResizeTextWidth,
-  } = useBoardTextInteraction({
-    texts,
-    selectedTextId,
-    editingTextId,
-    activeTool,
-    sheetWidth,
-    sheetHeight,
-    onSelectText,
-    onCommitTextTransform,
-    onRequestExpandSheet,
-  });
+    if (activeTool !== 'cursor') {
+      updateHoveredStrokeSync(null);
+    }
+  }, [activeTool, restoreAllTileSnapshots, updateHoveredStrokeSync]);
 
   const handleTextDoubleClick = useCallback(
     (item: TextItem) => {
@@ -846,6 +1012,12 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
 
   const isBrush = activeTool === 'brush';
   const isText = activeTool === 'text';
+  const strokeHoverCursor: 'move' | 'pointer' | null =
+    activeTool === 'cursor' && hoveredStrokeId !== null
+      ? hoveredStrokeId === selectedStrokeId
+        ? 'move'
+        : 'pointer'
+      : null;
 
   return (
     <div
@@ -860,6 +1032,7 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
       onPointerLeave={(e) => {
         if (e.pointerType === 'mouse') {
           updateCursorIndicator(e.clientX, e.clientY, false);
+          updateHoveredStrokeSync(null);
         }
       }}
       style={{
@@ -867,7 +1040,15 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
         touchAction: isBrush ? 'none' : 'auto',
       }}
       className={`relative isolate w-full bg-white select-none ${
-        isBrush ? 'cursor-crosshair' : isText ? 'cursor-text' : 'cursor-default'
+        isBrush
+          ? 'cursor-crosshair'
+          : isText
+          ? 'cursor-text'
+          : strokeHoverCursor === 'move'
+          ? 'cursor-move'
+          : strokeHoverCursor === 'pointer'
+          ? 'cursor-pointer'
+          : 'cursor-default'
       }`}
     >
       {/* Images layer beneath text & strokes so users can annotate on top of images */}
@@ -875,7 +1056,8 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
         images={resolvedImages}
         selectedImageId={activeTool === 'cursor' ? selectedImageId : null}
         interactive={activeTool === 'cursor'}
-        onImagePointerDown={startDrag}
+        strokeHoverCursor={strokeHoverCursor}
+        onImagePointerDown={handleImagePointerDown}
       />
 
       {/* Text blocks layer beneath multiply-blended highlighter so highlights tint cleanly over crisp text */}
@@ -886,6 +1068,7 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
         interactive={activeTool !== 'brush'}
         onTextPointerDown={startDragText}
         onTextDoubleClick={handleTextDoubleClick}
+        onTextDraftChange={onTextDraftChange}
         onCommitContent={onCommitTextContent}
         onMeasureSelectedHeight={setSelectedTextHeight}
         onRequestExpandSheet={onRequestExpandSheet}
@@ -900,11 +1083,43 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
           sheetWidth={sheetWidth}
           dpr={dpr}
           strokes={strokes}
+          hiddenStrokeId={activeTransformStrokeId}
           registerTile={registerTile}
         />
       ))}
 
-      {/* Active image selection outline, corner resize handles & floating layer/delete toolbar */}
+      {/* Isolated O(1) live canvas layer for actively dragged/resized/rotated stroke */}
+      {activeTransformStroke && (
+        <BoardStrokeLiveTransformLayer
+          stroke={activeTransformStroke}
+          sheetWidth={sheetWidth}
+          sheetHeight={sheetHeight}
+          scrollTop={viewportMetrics.scrollTop}
+          clientHeight={viewportMetrics.clientHeight}
+          dpr={dpr}
+          renderStroke={renderStrokeToLayers}
+        />
+      )}
+
+      {/* Active stroke selection outline, corner resize/rotate handles & floating layer/delete toolbar */}
+      {activeTool === 'cursor' && selectedStroke && (
+        <BoardStrokeSelectionOverlay
+          stroke={selectedStroke}
+          layerIndex={selectedDrawableIndex}
+          totalStrokes={totalDrawableStrokes}
+          sheetWidth={sheetWidth}
+          resizeModeHint={strokeResizeModeHint}
+          isRotating={isRotatingStroke}
+          rotateSnapHint={strokeRotateSnapHint}
+          lockedRotateSide={strokeLockedRotateSide}
+          onStartResize={startResizeStroke}
+          onStartRotate={startRotateStroke}
+          onMoveLayer={onMoveStrokeLayer}
+          onDelete={onDeleteStroke}
+        />
+      )}
+
+      {/* Active image selection outline, corner resize/rotate handles & floating layer/delete toolbar */}
       {activeTool === 'cursor' && selectedImage && (
         <BoardImageSelectionOverlay
           image={selectedImage}
@@ -912,7 +1127,11 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
           totalImages={resolvedImages.length}
           sheetWidth={sheetWidth}
           resizeModeHint={resizeModeHint}
+          isRotating={isRotating}
+          rotateSnapHint={rotateSnapHint}
+          lockedRotateSide={lockedRotateSide}
           onStartResize={startResize}
+          onStartRotate={startRotate}
           onMoveLayer={onMoveImageLayer}
           onDelete={onDeleteImage}
         />

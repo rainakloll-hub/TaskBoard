@@ -3,22 +3,92 @@ import {
   getAuth,
   GoogleAuthProvider,
   onAuthStateChanged,
+  signInWithCredential,
   signInWithPopup,
   User,
 } from 'firebase/auth';
 import firebaseConfig from '../firebase-applet-config.json';
+import { getDesktopBridge } from './projectFileSystem';
 import { parseProjectFromJsonText, Project } from './projectStorage';
 
-export const SCOPES = ['https://www.googleapis.com/auth/drive.file'];
+export const DRIVE_FILE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
+export const SCOPES = [DRIVE_FILE_SCOPE];
+const OAUTH_IDENTITY_SCOPES = ['openid', 'email', 'profile', ...SCOPES];
+const GIS_SCRIPT_SRC = 'https://accounts.google.com/gsi/client';
+
+export type DriveAuthUser = Pick<User, 'uid' | 'email' | 'displayName' | 'photoURL'>;
+
+interface GisTokenResponse {
+  access_token?: string;
+  expires_in?: number;
+  scope?: string;
+  token_type?: string;
+  error?: string;
+  error_description?: string;
+  error_uri?: string;
+}
+
+interface GisErrorResponse {
+  type?: 'popup_failed_to_open' | 'popup_closed' | 'unknown' | string;
+  message?: string;
+}
+
+interface GisTokenClient {
+  requestAccessToken: (overrideConfig?: { prompt?: string }) => void;
+}
+
+interface GoogleIdentityOAuth2 {
+  initTokenClient: (config: {
+    client_id: string;
+    scope: string;
+    prompt?: string;
+    callback: (response: GisTokenResponse) => void;
+    error_callback?: (error: GisErrorResponse) => void;
+  }) => GisTokenClient;
+  hasGrantedAllScopes?: (tokenResponse: GisTokenResponse, ...scopes: string[]) => boolean;
+  revoke?: (accessToken: string, done?: () => void) => void;
+}
+
+declare global {
+  interface Window {
+    google?: {
+      accounts?: {
+        oauth2?: GoogleIdentityOAuth2;
+      };
+    };
+  }
+}
 
 const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
 const auth = getAuth(app);
 
 const provider = new GoogleAuthProvider();
 SCOPES.forEach((scope) => provider.addScope(scope));
+provider.setCustomParameters({ prompt: 'select_account' });
 
 let isSigningIn = false;
 let cachedAccessToken: string | null = null;
+let cachedFallbackUser: DriveAuthUser | null = null;
+let gisLoadPromise: Promise<GoogleIdentityOAuth2 | null> | null = null;
+
+export class GoogleSignInError extends Error {
+  code: string;
+  causeDetail?: unknown;
+
+  constructor(code: string, message: string, causeDetail?: unknown) {
+    super(message);
+    this.name = 'GoogleSignInError';
+    this.code = code;
+    this.causeDetail = causeDetail;
+  }
+}
+
+export interface FormattedGoogleSignInError {
+  code: string;
+  rawMessage: string;
+  userMessage: string;
+  isCancellation: boolean;
+}
 
 export interface DriveUploadResult {
   id: string;
@@ -50,47 +120,536 @@ export class DriveApiError extends Error {
   }
 }
 
+const isHttpOrHttpsWindow = (): boolean => {
+  if (typeof window === 'undefined') return false;
+  const proto = window.location?.protocol;
+  return proto === 'http:' || proto === 'https:';
+};
+
+export const preloadGoogleIdentityScript = (): Promise<GoogleIdentityOAuth2 | null> => {
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
+    return Promise.resolve(null);
+  }
+  if (!isHttpOrHttpsWindow() || getDesktopBridge()) {
+    return Promise.resolve(null);
+  }
+  if (window.google?.accounts?.oauth2) {
+    return Promise.resolve(window.google.accounts.oauth2);
+  }
+  if (gisLoadPromise) {
+    return gisLoadPromise;
+  }
+
+  gisLoadPromise = new Promise<GoogleIdentityOAuth2 | null>((resolve) => {
+    let settled = false;
+    const finish = (oauth2: GoogleIdentityOAuth2 | null) => {
+      if (settled) return;
+      settled = true;
+      if (!oauth2) {
+        gisLoadPromise = null;
+      }
+      resolve(oauth2);
+    };
+
+    const timeoutId = window.setTimeout(() => {
+      finish(window.google?.accounts?.oauth2 ?? null);
+    }, 6000);
+
+    const existing = document.querySelector<HTMLScriptElement>(
+      `script[src="${GIS_SCRIPT_SRC}"]`
+    );
+    if (existing) {
+      existing.addEventListener(
+        'load',
+        () => {
+          window.clearTimeout(timeoutId);
+          finish(window.google?.accounts?.oauth2 ?? null);
+        },
+        { once: true }
+      );
+      existing.addEventListener(
+        'error',
+        () => {
+          window.clearTimeout(timeoutId);
+          finish(null);
+        },
+        { once: true }
+      );
+      return;
+    }
+
+    const script = document.createElement('script');
+    script.src = GIS_SCRIPT_SRC;
+    script.async = true;
+    script.defer = true;
+    script.onload = () => {
+      window.clearTimeout(timeoutId);
+      finish(window.google?.accounts?.oauth2 ?? null);
+    };
+    script.onerror = () => {
+      window.clearTimeout(timeoutId);
+      finish(null);
+    };
+    document.head.appendChild(script);
+  });
+
+  return gisLoadPromise;
+};
+
 export const initDriveAuth = (
-  onAuthState: (user: User | null, hasAccessToken: boolean) => void
+  onAuthState: (user: DriveAuthUser | null, hasAccessToken: boolean) => void
 ) => {
+  if (isHttpOrHttpsWindow() && !getDesktopBridge() && firebaseConfig.oAuthClientId) {
+    void preloadGoogleIdentityScript();
+  }
+
   return onAuthStateChanged(auth, (user) => {
     if (user) {
       if (cachedAccessToken) {
         onAuthState(user, true);
       } else if (!isSigningIn) {
         cachedAccessToken = null;
+        cachedFallbackUser = null;
         onAuthState(user, false);
       }
-    } else {
+    } else if (cachedAccessToken && cachedFallbackUser) {
+      onAuthState(cachedFallbackUser, true);
+    } else if (!isSigningIn) {
       cachedAccessToken = null;
+      cachedFallbackUser = null;
       onAuthState(null, false);
     }
   });
 };
 
+const fetchGoogleUserProfile = async (accessToken: string): Promise<DriveAuthUser> => {
+  const response = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+    },
+  });
+  if (!response.ok) {
+    throw new GoogleSignInError(
+      'auth/userinfo-failed',
+      `Не удалось получить профиль пользователя Google (HTTP ${response.status}).`
+    );
+  }
+  const data = (await response.json()) as {
+    sub?: string;
+    email?: string;
+    name?: string;
+    picture?: string;
+  };
+  return {
+    uid: data.sub || 'google-user',
+    email: data.email ?? null,
+    displayName: data.name ?? null,
+    photoURL: data.picture ?? null,
+  };
+};
+
+const finalizeAccessTokenSignIn = async (
+  accessToken: string
+): Promise<{ user: DriveAuthUser; accessToken: string }> => {
+  cachedAccessToken = accessToken;
+
+  try {
+    const credential = GoogleAuthProvider.credential(null, accessToken);
+    const credentialResult = await signInWithCredential(auth, credential);
+    cachedFallbackUser = null;
+    return {
+      user: credentialResult.user,
+      accessToken,
+    };
+  } catch (firebaseCredError) {
+    console.warn(
+      '[GoogleDriveAuth] signInWithCredential fallback to Google userinfo:',
+      firebaseCredError
+    );
+    const profile = await fetchGoogleUserProfile(accessToken);
+    cachedFallbackUser = profile;
+    return {
+      user: profile,
+      accessToken,
+    };
+  }
+};
+
+const hasGrantedDriveScope = (
+  oauth2: GoogleIdentityOAuth2,
+  response: GisTokenResponse
+): boolean => {
+  if (typeof oauth2.hasGrantedAllScopes === 'function') {
+    return oauth2.hasGrantedAllScopes(response, DRIVE_FILE_SCOPE);
+  }
+  const grantedList = String(response.scope || '')
+    .split(/\s+/)
+    .filter(Boolean);
+  return grantedList.includes(DRIVE_FILE_SCOPE);
+};
+
+const requestTokenViaGis = (
+  oauth2: GoogleIdentityOAuth2,
+  clientId: string
+): Promise<string> =>
+  new Promise<string>((resolve, reject) => {
+    let settled = false;
+    const settleResolve = (token: string) => {
+      if (settled) return;
+      settled = true;
+      resolve(token);
+    };
+    const settleReject = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+
+    try {
+      const tokenClient = oauth2.initTokenClient({
+        client_id: clientId,
+        scope: OAUTH_IDENTITY_SCOPES.join(' '),
+        prompt: 'select_account',
+        callback: (response: GisTokenResponse) => {
+          if (response.error) {
+            const mappedCode =
+              response.error === 'access_denied'
+                ? 'auth/access-denied'
+                : `auth/${response.error}`;
+            settleReject(
+              new GoogleSignInError(
+                mappedCode,
+                response.error_description || response.error,
+                response
+              )
+            );
+            return;
+          }
+
+          if (!response.access_token) {
+            settleReject(
+              new GoogleSignInError(
+                'auth/missing-access-token',
+                'Google не вернул токен доступа OAuth.',
+                response
+              )
+            );
+            return;
+          }
+
+          if (!hasGrantedDriveScope(oauth2, response)) {
+            settleReject(
+              new GoogleSignInError(
+                'auth/insufficient-scopes',
+                'Не предоставлен доступ к файлам Google Диска (drive.file).',
+                response
+              )
+            );
+            return;
+          }
+
+          settleResolve(response.access_token);
+        },
+        error_callback: (err: GisErrorResponse) => {
+          const errType = err?.type || 'unknown';
+          if (errType === 'popup_failed_to_open') {
+            settleReject(
+              new GoogleSignInError(
+                'auth/popup-blocked',
+                err?.message || 'Всплывающее окно авторизации Google было заблокировано браузером.',
+                err
+              )
+            );
+            return;
+          }
+          if (errType === 'popup_closed') {
+            settleReject(
+              new GoogleSignInError(
+                'auth/popup-closed-by-user',
+                err?.message || 'Окно входа в Google было закрыто пользователем.',
+                err
+              )
+            );
+            return;
+          }
+          settleReject(
+            new GoogleSignInError(
+              `auth/${errType}`,
+              err?.message || `Ошибка окна авторизации Google (${errType}).`,
+              err
+            )
+          );
+        },
+      });
+
+      tokenClient.requestAccessToken({ prompt: 'select_account' });
+    } catch (err) {
+      settleReject(
+        err instanceof Error
+          ? err
+          : new GoogleSignInError('auth/gis-init-failed', String(err), err)
+      );
+    }
+  });
+
 export const signInWithGoogleDrive = async (): Promise<{
-  user: User;
+  user: DriveAuthUser;
   accessToken: string;
 }> => {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    throw new GoogleSignInError(
+      'auth/network-request-failed',
+      'Отсутствует подключение к интернету.'
+    );
+  }
+
   try {
     isSigningIn = true;
+
+    // 1. Electron Desktop App (app://list.local): authenticate via system browser loopback OAuth
+    const desktopBridge = getDesktopBridge();
+    if (desktopBridge) {
+      if (typeof desktopBridge.signInWithGoogle !== 'function') {
+        throw new GoogleSignInError(
+          'auth/electron-bridge-outdated',
+          'Мост авторизации Electron недоступен. Перезапустите приложение.'
+        );
+      }
+      const clientId = (firebaseConfig.oAuthClientId || '').trim();
+      if (!clientId) {
+        throw new GoogleSignInError(
+          'auth/missing-oauth-client-id',
+          'В firebase-applet-config.json отсутствует oAuthClientId.'
+        );
+      }
+
+      const desktopResult = await desktopBridge.signInWithGoogle({
+        oAuthClientId: clientId,
+        scopes: OAUTH_IDENTITY_SCOPES,
+      });
+
+      if (!desktopResult.ok || !desktopResult.accessToken) {
+        throw new GoogleSignInError(
+          desktopResult.code || 'auth/electron-oauth-failed',
+          desktopResult.error || 'Не удалось выполнить вход через системный браузер.',
+          desktopResult
+        );
+      }
+
+      return await finalizeAccessTokenSignIn(desktopResult.accessToken);
+    }
+
+    // 2. Localhost IPv4 check: Google OAuth JavaScript Origins allow http://localhost:<port>, not 127.0.0.1
+    if (typeof window !== 'undefined' && window.location.hostname === '127.0.0.1') {
+      const portPart = window.location.port ? `:${window.location.port}` : '';
+      throw new GoogleSignInError(
+        'auth/unauthorized-domain',
+        `Домен 127.0.0.1 не авторизован в Google OAuth. Откройте приложение по адресу http://localhost${portPart}.`
+      );
+    }
+
+    // 3. Browser / AI Studio Preview: prefer Google Identity Services token client (works in cross-site iframes without 3P cookies & on localhost)
+    const clientId = (firebaseConfig.oAuthClientId || '').trim();
+    if (clientId && isHttpOrHttpsWindow()) {
+      const oauth2 =
+        window.google?.accounts?.oauth2 ?? (await preloadGoogleIdentityScript());
+      if (oauth2) {
+        const accessToken = await requestTokenViaGis(oauth2, clientId);
+        return await finalizeAccessTokenSignIn(accessToken);
+      }
+    }
+
+    // 4. Fallback: standard Firebase signInWithPopup if GIS script could not be loaded
     const result = await signInWithPopup(auth, provider);
     const credential = GoogleAuthProvider.credentialFromResult(result);
     if (!credential?.accessToken) {
-      throw new Error('Не удалось получить токен доступа Google Drive.');
+      throw new GoogleSignInError(
+        'auth/missing-access-token',
+        'Firebase Auth не вернул OAuth accessToken для Google Drive.'
+      );
     }
     cachedAccessToken = credential.accessToken;
+    cachedFallbackUser = null;
     return { user: result.user, accessToken: cachedAccessToken };
   } finally {
     isSigningIn = false;
   }
 };
 
+export const cancelGoogleDriveSignIn = async (): Promise<void> => {
+  const desktopBridge = getDesktopBridge();
+  if (desktopBridge && typeof desktopBridge.cancelGoogleSignIn === 'function') {
+    await desktopBridge.cancelGoogleSignIn();
+  }
+};
+
+export const formatGoogleSignInError = (error: unknown): FormattedGoogleSignInError => {
+  const errObj = error as { code?: unknown; message?: unknown } | null | undefined;
+  const rawCode =
+    typeof errObj?.code === 'string' && errObj.code.trim()
+      ? errObj.code.trim()
+      : 'auth/unknown';
+  const rawMessage =
+    error instanceof Error
+      ? error.message
+      : typeof errObj?.message === 'string'
+        ? errObj.message
+        : String(error ?? 'Неизвестная ошибка');
+
+  const origin = typeof window !== 'undefined' ? window.location.origin : '';
+  const hostname = typeof window !== 'undefined' ? window.location.hostname : '';
+  const port = typeof window !== 'undefined' && window.location.port ? `:${window.location.port}` : '';
+
+  switch (rawCode) {
+    case 'auth/popup-closed-by-user':
+    case 'auth/user-cancelled':
+      return {
+        code: rawCode,
+        rawMessage,
+        isCancellation: true,
+        userMessage: 'Вход в Google отменён: окно авторизации было закрыто до завершения входа.',
+      };
+
+    case 'auth/cancelled-popup-request':
+      return {
+        code: rawCode,
+        rawMessage,
+        isCancellation: true,
+        userMessage: 'Предыдущий запрос входа отменён из-за открытия нового окна авторизации.',
+      };
+
+    case 'auth/access-denied':
+      return {
+        code: rawCode,
+        rawMessage,
+        isCancellation: true,
+        userMessage: 'Доступ отклонён: вы не подтвердили вход или доступ к Google Диску.',
+      };
+
+    case 'auth/insufficient-scopes':
+      return {
+        code: rawCode,
+        rawMessage,
+        isCancellation: false,
+        userMessage:
+          'Не предоставлен доступ к файлам Google Диска (drive.file). Нажмите «Войти через Google» и отметьте галочку доступа.',
+      };
+
+    case 'auth/popup-blocked':
+      return {
+        code: rawCode,
+        rawMessage,
+        isCancellation: false,
+        userMessage:
+          'Браузер заблокировал всплывающее окно входа Google (auth/popup-blocked). Разрешите всплывающие окна для этого сайта и попробуйте снова.',
+      };
+
+    case 'auth/unauthorized-domain':
+    case 'auth/redirect-uri-mismatch':
+      return {
+        code: rawCode,
+        rawMessage,
+        isCancellation: false,
+        userMessage:
+          hostname === '127.0.0.1'
+            ? `Адрес ${origin} не авторизован в Google OAuth (${rawCode}). Откройте приложение через http://localhost${port}.`
+            : `Текущий домен (${origin || 'неизвестный origin'}) не добавлен в список разрешённых доменов OAuth / Firebase (${rawCode}).`,
+      };
+
+    case 'auth/web-storage-unsupported':
+      return {
+        code: rawCode,
+        rawMessage,
+        isCancellation: false,
+        userMessage:
+          'Браузер блокирует сторонние cookie/хранилище во встроенном окне (auth/web-storage-unsupported). Разрешите cookie или откройте приложение в отдельной вкладке.',
+      };
+
+    case 'auth/network-request-failed':
+      return {
+        code: rawCode,
+        rawMessage,
+        isCancellation: false,
+        userMessage:
+          'Сетевая ошибка при подключении к Google (auth/network-request-failed). Проверьте интернет, VPN или блокировщики скриптов для accounts.google.com.',
+      };
+
+    case 'auth/operation-not-allowed':
+      return {
+        code: rawCode,
+        rawMessage,
+        isCancellation: false,
+        userMessage:
+          'Провайдер входа Google отключён в настройках Firebase Authentication (auth/operation-not-allowed).',
+      };
+
+    case 'auth/operation-not-supported-in-this-environment':
+      return {
+        code: rawCode,
+        rawMessage,
+        isCancellation: false,
+        userMessage: `Среда выполнения (${origin}) не поддерживает стандартный браузерный popup-вход (${rawCode}).`,
+      };
+
+    case 'auth/invalid-api-key':
+    case 'auth/invalid-oauth-client-id':
+    case 'auth/missing-oauth-client-id':
+      return {
+        code: rawCode,
+        rawMessage,
+        isCancellation: false,
+        userMessage: `Ошибка конфигурации OAuth / Firebase (${rawCode}): проверьте apiKey и oAuthClientId в firebase-applet-config.json.`,
+      };
+
+    case 'auth/timeout':
+      return {
+        code: rawCode,
+        rawMessage,
+        isCancellation: false,
+        userMessage:
+          'Время ожидания входа в браузере истекло (auth/timeout). Нажмите «Войти через Google» и завершите вход в открывшейся вкладке.',
+      };
+
+    case 'auth/external-browser-failed':
+    case 'auth/loopback-server-failed':
+      return {
+        code: rawCode,
+        rawMessage,
+        isCancellation: false,
+        userMessage: `${rawMessage} (${rawCode})`,
+      };
+
+    default:
+      return {
+        code: rawCode,
+        rawMessage,
+        isCancellation: false,
+        userMessage:
+          rawCode !== 'auth/unknown'
+            ? `Ошибка входа в Google (${rawCode}): ${rawMessage}`
+            : `Ошибка входа в Google: ${rawMessage}`,
+      };
+  }
+};
+
 export const getDriveAccessToken = (): string | null => cachedAccessToken;
 
 export const signOutGoogleDrive = async (): Promise<void> => {
-  await auth.signOut();
+  const tokenToRevoke = cachedAccessToken;
   cachedAccessToken = null;
+  cachedFallbackUser = null;
+  try {
+    await auth.signOut();
+  } catch (err) {
+    console.warn('[GoogleDriveAuth] Firebase signOut warning:', err);
+  }
+  if (tokenToRevoke && typeof window !== 'undefined' && window.google?.accounts?.oauth2?.revoke) {
+    try {
+      window.google.accounts.oauth2.revoke(tokenToRevoke);
+    } catch {
+      // Non-fatal token revocation cleanup
+    }
+  }
 };
 
 const requireAccessToken = (): string => {
@@ -220,7 +779,11 @@ export const listDriveProjects = async (): Promise<DriveProjectFile[]> => {
   return files.filter((file) => {
     if (file.appProperties?.app === 'list-whiteboard') return true;
     const lower = file.name.toLowerCase();
-    return lower.endsWith('.board.json') || lower.endsWith('.listboard.json') || lower.endsWith('.json');
+    return (
+      lower.endsWith('.board.json') ||
+      lower.endsWith('.listboard.json') ||
+      lower.endsWith('.json')
+    );
   });
 };
 
@@ -276,4 +839,3 @@ export const downloadDriveProject = async (
     file,
   };
 };
-
