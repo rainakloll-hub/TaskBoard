@@ -38,6 +38,7 @@ interface ProjectsModalProps {
   activeProjectSyncStatus: ProjectSyncStatus;
   googleUserEmail: string | null;
   hasDriveToken: boolean;
+  driveTokenNeedsRefresh?: boolean;
   isSigningInDrive: boolean;
   isSyncingDrive: boolean;
   driveFiles: DriveProjectFile[];
@@ -110,6 +111,7 @@ export const ProjectsModal: React.FC<ProjectsModalProps> = ({
   activeProjectSyncStatus,
   googleUserEmail,
   hasDriveToken,
+  driveTokenNeedsRefresh = false,
   isSigningInDrive,
   isSyncingDrive,
   driveFiles,
@@ -896,10 +898,74 @@ export const ProjectsModal: React.FC<ProjectsModalProps> = ({
                   </button>
                 </div>
 
+                {driveTokenNeedsRefresh && driveFiles.length > 0 && (
+                  <div className="px-6 py-2.5 bg-amber-50 border-b border-amber-200 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900">
+                    <span>
+                      Срок действия временного токена Google истёк. Подтвердите доступ, чтобы
+                      обновить список файлов.
+                    </span>
+                    <button
+                      type="button"
+                      disabled={isSigningInDrive}
+                      onClick={onGoogleSignIn}
+                      className="h-7 px-2.5 rounded-md bg-white border border-amber-300 hover:bg-amber-100 disabled:opacity-60 text-amber-950 font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer"
+                    >
+                      {isSigningInDrive ? 'Обновление…' : 'Обновить доступ'}
+                    </button>
+                  </div>
+                )}
+
                 {isLoadingDriveFiles && driveFiles.length === 0 ? (
                   <div className="px-6 py-14 flex items-center justify-center gap-2.5 text-sm text-zinc-500">
                     <Loader2 className="w-4 h-4 animate-spin text-zinc-400" />
                     <span>Загрузка проектов из Google Диска…</span>
+                  </div>
+                ) : driveTokenNeedsRefresh && driveFiles.length === 0 ? (
+                  <div className="px-6 py-14 flex flex-col items-center text-center max-w-md mx-auto space-y-4">
+                    <div className="space-y-1.5">
+                      <h3 className="text-sm font-semibold text-zinc-950">
+                        Требуется обновить доступ к Google Диску
+                      </h3>
+                      <p className="text-xs text-zinc-600 leading-relaxed">
+                        Вы остаётесь в аккаунте{googleUserEmail ? ` (${googleUserEmail})` : ''}, но
+                        временный токен Google Диска истёк. Подтвердите доступ, чтобы загрузить
+                        список файлов.
+                      </p>
+                    </div>
+                    {driveAuthError && (
+                      <div
+                        role="alert"
+                        className="w-full rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-left text-xs text-red-900 leading-relaxed"
+                      >
+                        {driveAuthError}
+                      </div>
+                    )}
+                    <div className="flex flex-col items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={isSigningInDrive}
+                        onClick={onGoogleSignIn}
+                        className="gsi-material-button"
+                      >
+                        <GoogleLogoIcon />
+                        <span>
+                          {isSigningInDrive
+                            ? isDesktopApp
+                              ? 'Ожидание подтверждения в браузере…'
+                              : 'Обновление доступа…'
+                            : 'Обновить доступ'}
+                        </span>
+                      </button>
+                      {isDesktopApp && isSigningInDrive && onCancelGoogleSignIn && (
+                        <button
+                          type="button"
+                          onClick={onCancelGoogleSignIn}
+                          className="h-8 px-3 rounded-md text-xs text-zinc-600 hover:text-zinc-900 hover:bg-zinc-100 transition-colors cursor-pointer"
+                        >
+                          Отменить ожидание входа
+                        </button>
+                      )}
+                    </div>
                   </div>
                 ) : driveFilesError ? (
                   <div className="px-6 py-14 text-center space-y-3">

@@ -2,6 +2,7 @@ import { BrushType, StrokeItem, StrokeTransform } from './BoardCanvas';
 import { ImageItem, normalizeImage } from './BoardImages';
 import { normalizeTextItem, TextItem } from './BoardTexts';
 import { MIN_STROKE_BOX_SIZE, normalizeRotationDeg, roundCoord } from './imageTransformGeometry';
+import { getDefaultStrokeLayer, isStrokeLayer, StrokeLayer } from './StrokeStyleControls';
 
 /* ───────────────────────── Data Structures ───────────────────────── */
 
@@ -93,6 +94,13 @@ export const createProject = (name: string): Project => {
   };
 };
 
+export const normalizeGroupId = (raw: unknown): string | undefined => {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 128) return undefined;
+  return trimmed;
+};
+
 const normalizeStrokeTransform = (raw: unknown): StrokeTransform | undefined => {
   if (!raw || typeof raw !== 'object') return undefined;
   const t = raw as Partial<StrokeTransform>;
@@ -129,6 +137,8 @@ export const normalizeStroke = (raw: unknown): StrokeItem | null => {
     boxWidth?: unknown;
     boxHeight?: unknown;
     rotation?: unknown;
+    layer?: unknown;
+    groupId?: unknown;
   };
   if (!Array.isArray(s.points) || s.points.length === 0) return null;
 
@@ -163,6 +173,15 @@ export const normalizeStroke = (raw: unknown): StrokeItem | null => {
         })
       : undefined;
 
+  const resolvedLayer: StrokeLayer | undefined =
+    validTool !== 'eraser'
+      ? isStrokeLayer(s.layer)
+        ? s.layer
+        : getDefaultStrokeLayer(validTool)
+      : undefined;
+
+  const groupId = validTool !== 'eraser' ? normalizeGroupId(s.groupId) : undefined;
+
   return {
     id: typeof s.id === 'string' && s.id.trim() ? s.id : createId('stk'),
     points,
@@ -175,7 +194,9 @@ export const normalizeStroke = (raw: unknown): StrokeItem | null => {
         : validTool === 'highlighter'
         ? 0.38
         : 1,
+    ...(resolvedLayer ? { layer: resolvedLayer } : {}),
     ...(transform ? { transform } : {}),
+    ...(groupId ? { groupId } : {}),
   };
 };
 
@@ -352,7 +373,10 @@ export const buildProjectFileName = (projectName: string): string => {
   return `${safe || 'проект'}.board.json`;
 };
 
-export const serializeProjectToJson = (project: Project): { fileName: string; json: string } => {
+export const serializeProjectToJson = (
+  project: Project,
+  options?: { pretty?: boolean }
+): { fileName: string; json: string } => {
   const { localSaveDir: _localSaveDir, ...portableProject } = project;
   const payload: ProjectFileEnvelope = {
     formatVersion: 1,
@@ -362,7 +386,7 @@ export const serializeProjectToJson = (project: Project): { fileName: string; js
   };
   return {
     fileName: buildProjectFileName(project.name),
-    json: JSON.stringify(payload, null, 2),
+    json: options?.pretty ? JSON.stringify(payload, null, 2) : JSON.stringify(payload),
   };
 };
 
@@ -545,35 +569,67 @@ const sortProjectsByUpdatedDesc = (projects: Project[]): Project[] =>
     return tB - tA;
   });
 
+const lastPersistedProjectRefs = new Map<string, Project>();
+let lastPersistedActiveProjectId: string | null = null;
+
 export const saveProjectToIndexedDb = async (project: Project): Promise<void> => {
+  if (lastPersistedProjectRefs.get(project.id) === project) {
+    return;
+  }
   const db = await openProjectsDb();
   const tx = db.transaction([STORE_PROJECTS], 'readwrite');
   tx.objectStore(STORE_PROJECTS).put(project);
   await waitTransaction(tx);
+  lastPersistedProjectRefs.set(project.id, project);
 };
 
 export const saveWorkspaceMetaAndProjects = async (
   projects: Project[],
   activeProjectId?: string
 ): Promise<void> => {
-  const db = await openProjectsDb();
-  const storeNames = activeProjectId ? [STORE_PROJECTS, STORE_META] : [STORE_PROJECTS];
-  const tx = db.transaction(storeNames, 'readwrite');
-  const projectsStore = tx.objectStore(STORE_PROJECTS);
-  for (const project of projects) {
-    projectsStore.put(project);
+  const projectsToWrite = projects.filter((p) => lastPersistedProjectRefs.get(p.id) !== p);
+  const needActiveMeta = Boolean(
+    activeProjectId && activeProjectId !== lastPersistedActiveProjectId
+  );
+
+  if (projectsToWrite.length === 0 && !needActiveMeta) {
+    return;
   }
-  if (activeProjectId) {
+
+  const db = await openProjectsDb();
+  const storeNames: string[] = [];
+  if (projectsToWrite.length > 0) storeNames.push(STORE_PROJECTS);
+  if (needActiveMeta) storeNames.push(STORE_META);
+
+  const tx = db.transaction(storeNames, 'readwrite');
+  if (projectsToWrite.length > 0) {
+    const projectsStore = tx.objectStore(STORE_PROJECTS);
+    for (const project of projectsToWrite) {
+      projectsStore.put(project);
+    }
+  }
+  if (needActiveMeta && activeProjectId) {
     tx.objectStore(STORE_META).put({ key: META_ACTIVE_PROJECT_KEY, value: activeProjectId });
   }
   await waitTransaction(tx);
+
+  for (const project of projectsToWrite) {
+    lastPersistedProjectRefs.set(project.id, project);
+  }
+  if (needActiveMeta && activeProjectId) {
+    lastPersistedActiveProjectId = activeProjectId;
+  }
 };
 
 export const saveActiveProjectIdToIndexedDb = async (activeProjectId: string): Promise<void> => {
+  if (activeProjectId === lastPersistedActiveProjectId) {
+    return;
+  }
   const db = await openProjectsDb();
   const tx = db.transaction([STORE_META], 'readwrite');
   tx.objectStore(STORE_META).put({ key: META_ACTIVE_PROJECT_KEY, value: activeProjectId });
   await waitTransaction(tx);
+  lastPersistedActiveProjectId = activeProjectId;
 };
 
 const buildDirHandleMetaKey = (projectId: string): string => `dirHandle:${projectId}`;
@@ -624,6 +680,14 @@ export const deleteProjectFromIndexedDb = async (
     metaStore.put({ key: META_ACTIVE_PROJECT_KEY, value: nextActiveProjectId });
   }
   await waitTransaction(tx);
+
+  lastPersistedProjectRefs.delete(projectId);
+  if (replacementProject) {
+    lastPersistedProjectRefs.set(replacementProject.id, replacementProject);
+  }
+  if (nextActiveProjectId) {
+    lastPersistedActiveProjectId = nextActiveProjectId;
+  }
 };
 
 export const loadWorkspaceFromIndexedDb = async (): Promise<{
@@ -651,6 +715,11 @@ export const loadWorkspaceFromIndexedDb = async (): Promise<{
       const activeProjectId = sorted.some((p) => p.id === savedActiveId)
         ? savedActiveId
         : sorted[0].id;
+      lastPersistedProjectRefs.clear();
+      for (const p of sorted) {
+        lastPersistedProjectRefs.set(p.id, p);
+      }
+      lastPersistedActiveProjectId = activeProjectId === savedActiveId ? activeProjectId : null;
       return {
         workspace: { projects: sorted, activeProjectId },
         migratedFromLocalStorage: false,

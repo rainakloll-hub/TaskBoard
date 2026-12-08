@@ -72,6 +72,8 @@ function setupAppUpdater({ app, ipcMain, dialog, getMainWindow, isTrustedIpcEven
   let promptedVersion = null;
   let periodicTimer = null;
   let initialTimer = null;
+  let lastProgressBroadcastAt = 0;
+  let lastBroadcastPercent = -1;
 
   const getPublicState = () => ({ ...state });
 
@@ -158,6 +160,15 @@ function setupAppUpdater({ app, ipcMain, dialog, getMainWindow, isTrustedIpcEven
           ? progressObj.percent
           : 0;
       const clampedPercent = Math.max(0, Math.min(100, Math.round(rawPercent)));
+      const now = Date.now();
+      if (
+        clampedPercent < 100 &&
+        (clampedPercent === lastBroadcastPercent || now - lastProgressBroadcastAt < 200)
+      ) {
+        return;
+      }
+      lastProgressBroadcastAt = now;
+      lastBroadcastPercent = clampedPercent;
       setState({
         status: 'downloading',
         progress: clampedPercent,
@@ -391,6 +402,8 @@ function setupAppUpdater({ app, ipcMain, dialog, getMainWindow, isTrustedIpcEven
     initialTimer.unref?.();
 
     periodicTimer = setInterval(() => {
+      const win = getMainWindow();
+      if (!win || win.isDestroyed()) return;
       void runCheck(false);
     }, PERIODIC_CHECK_INTERVAL_MS);
     periodicTimer.unref?.();
@@ -398,8 +411,15 @@ function setupAppUpdater({ app, ipcMain, dialog, getMainWindow, isTrustedIpcEven
 
   return {
     dispose: () => {
-      if (initialTimer) clearTimeout(initialTimer);
-      if (periodicTimer) clearInterval(periodicTimer);
+      if (initialTimer) {
+        clearTimeout(initialTimer);
+        initialTimer = null;
+      }
+      if (periodicTimer) {
+        clearInterval(periodicTimer);
+        periodicTimer = null;
+      }
+      autoUpdater?.removeAllListeners?.();
     },
   };
 }

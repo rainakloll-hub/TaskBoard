@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ArrowDown, ArrowUp, RotateCw, Trash2 } from 'lucide-react';
+import { RotateCw } from 'lucide-react';
 import {
   computeDraggedTransform,
   computeResizedTransform,
@@ -17,6 +17,18 @@ import {
   RotateHandleSide,
   roundCoord,
 } from './imageTransformGeometry';
+import {
+  getStrokeLayerLiveZIndex,
+  HIT_TEST_LAYER_ORDER,
+  resolveStrokeLayer,
+  resolveStrokeOpacity,
+  StrokeFloatingToolbar,
+  StrokeLayer,
+  StrokeStylePatch,
+} from './StrokeStyleControls';
+
+export type { StrokeLayer, StrokeStylePatch };
+export { resolveStrokeLayer, resolveStrokeOpacity };
 
 /* ───────────────────────── Stroke Object Types ───────────────────────── */
 
@@ -36,7 +48,9 @@ export interface StrokeItem {
   width: number;
   tool?: BrushType;
   opacity?: number;
+  layer?: StrokeLayer;
   transform?: StrokeTransform;
+  groupId?: string;
 }
 
 export interface StrokeBaseBox {
@@ -215,19 +229,22 @@ const pointToSegmentDistanceSq = (
   return dx * dx + dy * dy;
 };
 
-const toWorldX = (m: CachedStrokeMetrics, px: number, py: number): number => {
+export const strokePointToWorldX = (m: CachedStrokeMetrics, px: number, py: number): number => {
   if (m.isIdentity) return px;
   const lx = (px - m.baseCenterX) * m.sx;
   const ly = (py - m.baseCenterY) * m.sy;
   return m.worldBounds.centerX + lx * m.cos - ly * m.sin;
 };
 
-const toWorldY = (m: CachedStrokeMetrics, px: number, py: number): number => {
+export const strokePointToWorldY = (m: CachedStrokeMetrics, px: number, py: number): number => {
   if (m.isIdentity) return py;
   const lx = (px - m.baseCenterX) * m.sx;
   const ly = (py - m.baseCenterY) * m.sy;
   return m.worldBounds.centerY + lx * m.sin + ly * m.cos;
 };
+
+const toWorldX = strokePointToWorldX;
+const toWorldY = strokePointToWorldY;
 
 export const hitTestSingleStroke = (
   stroke: StrokeItem,
@@ -279,12 +296,18 @@ export const hitTestSingleStroke = (
 export const hitTestStrokesAtPoint = (
   strokes: StrokeItem[],
   boardX: number,
-  boardY: number
+  boardY: number,
+  allowedLayers?: ReadonlySet<StrokeLayer>
 ): StrokeItem | null => {
-  for (let i = strokes.length - 1; i >= 0; i -= 1) {
-    const stroke = strokes[i];
-    if (hitTestSingleStroke(stroke, boardX, boardY)) {
-      return stroke;
+  for (let l = 0; l < HIT_TEST_LAYER_ORDER.length; l += 1) {
+    const layer = HIT_TEST_LAYER_ORDER[l];
+    if (allowedLayers && !allowedLayers.has(layer)) continue;
+    for (let i = strokes.length - 1; i >= 0; i -= 1) {
+      const stroke = strokes[i];
+      if (resolveStrokeLayer(stroke) !== layer) continue;
+      if (hitTestSingleStroke(stroke, boardX, boardY)) {
+        return stroke;
+      }
     }
   }
   return null;
@@ -535,6 +558,8 @@ export const eraseStrokesByPath = (
         width: worldWidth,
         tool: stroke.tool ?? 'pen',
         opacity: stroke.opacity,
+        ...(stroke.layer ? { layer: stroke.layer } : {}),
+        ...(stroke.groupId ? { groupId: stroke.groupId } : {}),
       });
     }
   }
@@ -549,8 +574,9 @@ interface StrokeInteractionState {
   strokeId: string;
   pointerId: number;
   surfaceEl: HTMLElement | null;
-  fallbackSurfaceLeft: number;
-  fallbackSurfaceTop: number;
+  cachedSurfaceLeft: number;
+  cachedSurfaceTop: number;
+  surfaceRectDirty: boolean;
   startBoardX: number;
   startBoardY: number;
   startClientX: number;
@@ -565,23 +591,26 @@ interface StrokeInteractionState {
   moved: boolean;
 }
 
-const resolveBoardPoint = (
-  surfaceEl: HTMLElement | null,
-  fallbackLeft: number,
-  fallbackTop: number,
+const resolveBoardPointCached = (
+  state: Pick<
+    StrokeInteractionState,
+    'surfaceEl' | 'cachedSurfaceLeft' | 'cachedSurfaceTop' | 'surfaceRectDirty'
+  >,
   clientX: number,
   clientY: number
-): { x: number; y: number } => {
-  if (surfaceEl) {
-    const rect = surfaceEl.getBoundingClientRect();
-    return {
-      x: clientX - rect.left,
-      y: clientY - rect.top,
-    };
+): { x: number; y: number; left: number; top: number } => {
+  let left = state.cachedSurfaceLeft;
+  let top = state.cachedSurfaceTop;
+  if (state.surfaceEl && state.surfaceRectDirty) {
+    const rect = state.surfaceEl.getBoundingClientRect();
+    left = rect.left;
+    top = rect.top;
   }
   return {
-    x: clientX - fallbackLeft,
-    y: clientY - fallbackTop,
+    x: clientX - left,
+    y: clientY - top,
+    left,
+    top,
   };
 };
 
@@ -604,6 +633,7 @@ export const useBoardStrokeInteraction = ({
   onCommitStrokeTransform: (strokeId: string, nextTransform: StrokeTransform) => void;
   onRequestExpandSheet?: (minHeight: number) => void;
 }) => {
+  const [isInteracting, setIsInteracting] = useState(false);
   const [draftTransform, setDraftTransform] = useState<{
     id: string;
     transform: StrokeTransform;
@@ -616,6 +646,12 @@ export const useBoardStrokeInteraction = ({
   const interactionRef = useRef<StrokeInteractionState | null>(null);
   const draftTransformRef = useRef<{ id: string; transform: StrokeTransform } | null>(null);
   draftTransformRef.current = draftTransform;
+  const moveRafRef = useRef<number | null>(null);
+  const pendingPointerRef = useRef<{
+    clientX: number;
+    clientY: number;
+    shiftKey: boolean;
+  } | null>(null);
 
   const sheetWidthRef = useRef(sheetWidth);
   sheetWidthRef.current = sheetWidth;
@@ -632,19 +668,17 @@ export const useBoardStrokeInteraction = ({
       state.shiftKey = shiftKey;
 
       if (state.mode === 'rotate') {
-        setRotateSnapHint(shiftKey);
+        setRotateSnapHint((prev) => (prev === shiftKey ? prev : shiftKey));
       }
 
       const clientDx = clientX - state.startClientX;
       const clientDy = clientY - state.startClientY;
 
-      const boardPt = resolveBoardPoint(
-        state.surfaceEl,
-        state.fallbackSurfaceLeft,
-        state.fallbackSurfaceTop,
-        clientX,
-        clientY
-      );
+      const boardPt = resolveBoardPointCached(state, clientX, clientY);
+      state.cachedSurfaceLeft = boardPt.left;
+      state.cachedSurfaceTop = boardPt.top;
+      state.surfaceRectDirty = false;
+
       const dx = boardPt.x - state.startBoardX;
       const dy = boardPt.y - state.startBoardY;
 
@@ -675,7 +709,8 @@ export const useBoardStrokeInteraction = ({
           sheetWidthRef.current
         );
       } else if (state.mode === 'resize') {
-        setResizeModeHint(shiftKey ? 'free' : 'proportional');
+        const nextHint = shiftKey ? 'free' : 'proportional';
+        setResizeModeHint((prev) => (prev === nextHint ? prev : nextHint));
         nextTransform = computeResizedTransform(
           state.initialTransform,
           state.corner!,
@@ -720,9 +755,23 @@ export const useBoardStrokeInteraction = ({
 
   const endInteraction = useCallback(
     (commit: boolean) => {
+      if (moveRafRef.current !== null) {
+        window.cancelAnimationFrame(moveRafRef.current);
+        moveRafRef.current = null;
+      }
+      const pending = pendingPointerRef.current;
+      pendingPointerRef.current = null;
+      if (commit && pending && interactionRef.current) {
+        applyInteractionAt(pending.clientX, pending.clientY, pending.shiftKey);
+      }
+
       const state = interactionRef.current;
-      if (!state) return;
+      if (!state) {
+        setIsInteracting(false);
+        return;
+      }
       interactionRef.current = null;
+      setIsInteracting(false);
       setResizeModeHint(null);
       setIsRotating(false);
       setRotateSnapHint(false);
@@ -736,20 +785,47 @@ export const useBoardStrokeInteraction = ({
         onCommitStrokeTransform(state.strokeId, finalDraft.transform);
       }
     },
-    [onCommitStrokeTransform]
+    [applyInteractionAt, onCommitStrokeTransform]
   );
 
   useEffect(() => {
+    if (!isInteracting) return;
+
+    const markSurfaceRectDirty = () => {
+      if (interactionRef.current) {
+        interactionRef.current.surfaceRectDirty = true;
+      }
+    };
+
     const handlePointerMove = (e: PointerEvent) => {
       const state = interactionRef.current;
       if (!state || e.pointerId !== state.pointerId) return;
       e.preventDefault();
-      applyInteractionAt(e.clientX, e.clientY, e.shiftKey);
+      pendingPointerRef.current = {
+        clientX: e.clientX,
+        clientY: e.clientY,
+        shiftKey: e.shiftKey,
+      };
+      if (moveRafRef.current === null) {
+        moveRafRef.current = window.requestAnimationFrame(() => {
+          moveRafRef.current = null;
+          const latest = pendingPointerRef.current;
+          pendingPointerRef.current = null;
+          if (latest) {
+            applyInteractionAt(latest.clientX, latest.clientY, latest.shiftKey);
+          }
+        });
+      }
     };
 
     const handlePointerUp = (e: PointerEvent) => {
       const state = interactionRef.current;
       if (!state || e.pointerId !== state.pointerId) return;
+      pendingPointerRef.current = {
+        clientX: e.clientX,
+        clientY: e.clientY,
+        shiftKey: e.shiftKey,
+      };
       endInteraction(true);
     };
 
@@ -776,15 +852,23 @@ export const useBoardStrokeInteraction = ({
     window.addEventListener('pointercancel', handlePointerCancel);
     window.addEventListener('keydown', handleShiftToggle);
     window.addEventListener('keyup', handleShiftToggle);
+    window.addEventListener('scroll', markSurfaceRectDirty, true);
+    window.addEventListener('resize', markSurfaceRectDirty);
 
     return () => {
+      if (moveRafRef.current !== null) {
+        window.cancelAnimationFrame(moveRafRef.current);
+        moveRafRef.current = null;
+      }
       window.removeEventListener('pointermove', handlePointerMove);
       window.removeEventListener('pointerup', handlePointerUp);
       window.removeEventListener('pointercancel', handlePointerCancel);
       window.removeEventListener('keydown', handleShiftToggle);
       window.removeEventListener('keyup', handleShiftToggle);
+      window.removeEventListener('scroll', markSurfaceRectDirty, true);
+      window.removeEventListener('resize', markSurfaceRectDirty);
     };
-  }, [applyInteractionAt, endInteraction]);
+  }, [isInteracting, applyInteractionAt, endInteraction]);
 
   useEffect(() => {
     if (activeTool !== 'cursor' && interactionRef.current) {
@@ -799,13 +883,13 @@ export const useBoardStrokeInteraction = ({
     clientY: number
   ) => {
     const surfaceEl = targetEl.closest('[data-board-surface="true"]') as HTMLElement | null;
-    let fallbackSurfaceLeft = 0;
-    let fallbackSurfaceTop = 0;
+    let cachedSurfaceLeft = 0;
+    let cachedSurfaceTop = 0;
 
     if (surfaceEl) {
       const rect = surfaceEl.getBoundingClientRect();
-      fallbackSurfaceLeft = rect.left;
-      fallbackSurfaceTop = rect.top;
+      cachedSurfaceLeft = rect.left;
+      cachedSurfaceTop = rect.top;
     } else {
       const boxEl = targetEl.closest(
         '[data-board-stroke-selection-frame="true"]'
@@ -814,25 +898,18 @@ export const useBoardStrokeInteraction = ({
         const boxRect = boxEl.getBoundingClientRect();
         const boxCenterClientX = boxRect.left + boxRect.width / 2;
         const boxCenterClientY = boxRect.top + boxRect.height / 2;
-        fallbackSurfaceLeft = boxCenterClientX - (transform.x + transform.width / 2);
-        fallbackSurfaceTop = boxCenterClientY - (transform.y + transform.height / 2);
+        cachedSurfaceLeft = boxCenterClientX - (transform.x + transform.width / 2);
+        cachedSurfaceTop = boxCenterClientY - (transform.y + transform.height / 2);
       }
     }
 
-    const startPt = resolveBoardPoint(
-      surfaceEl,
-      fallbackSurfaceLeft,
-      fallbackSurfaceTop,
-      clientX,
-      clientY
-    );
-
     return {
       surfaceEl,
-      fallbackSurfaceLeft,
-      fallbackSurfaceTop,
-      startBoardX: startPt.x,
-      startBoardY: startPt.y,
+      cachedSurfaceLeft,
+      cachedSurfaceTop,
+      surfaceRectDirty: false,
+      startBoardX: clientX - cachedSurfaceLeft,
+      startBoardY: clientY - cachedSurfaceTop,
     };
   };
 
@@ -866,6 +943,7 @@ export const useBoardStrokeInteraction = ({
         initialTransform,
         moved: false,
       };
+      setIsInteracting(true);
     },
     [activeTool, onSelectStroke]
   );
@@ -901,6 +979,7 @@ export const useBoardStrokeInteraction = ({
         moved: false,
       };
       setResizeModeHint(e.shiftKey ? 'free' : 'proportional');
+      setIsInteracting(true);
     },
     [activeTool]
   );
@@ -948,14 +1027,13 @@ export const useBoardStrokeInteraction = ({
       setLockedRotateSide(side);
       setIsRotating(true);
       setRotateSnapHint(e.shiftKey);
+      setIsInteracting(true);
     },
     [activeTool]
   );
 
   const { selectedStroke, selectedDrawableIndex, totalDrawableStrokes, activeTransformStroke } =
     useMemo(() => {
-      let drawableCount = 0;
-      let foundIndex = -1;
       let foundStroke: StrokeItem | null = null;
       let liveStroke: StrokeItem | null = null;
 
@@ -972,15 +1050,28 @@ export const useBoardStrokeInteraction = ({
         }
         if (selectedStrokeId && s.id === selectedStrokeId) {
           foundStroke = resolved;
-          foundIndex = drawableCount;
         }
-        drawableCount += 1;
+      }
+
+      let drawableInLayerCount = 0;
+      let foundIndexInLayer = -1;
+      if (foundStroke) {
+        const activeLayer = resolveStrokeLayer(foundStroke);
+        for (let i = 0; i < strokes.length; i += 1) {
+          const s = strokes[i];
+          if (!isSelectableStroke(s)) continue;
+          if (resolveStrokeLayer(s) !== activeLayer) continue;
+          if (s.id === foundStroke.id) {
+            foundIndexInLayer = drawableInLayerCount;
+          }
+          drawableInLayerCount += 1;
+        }
       }
 
       return {
         selectedStroke: foundStroke,
-        selectedDrawableIndex: foundIndex,
-        totalDrawableStrokes: drawableCount,
+        selectedDrawableIndex: foundIndexInLayer,
+        totalDrawableStrokes: drawableInLayerCount,
         activeTransformStroke: liveStroke,
       };
     }, [draftTransform, selectedStrokeId, strokes]);
@@ -1011,12 +1102,8 @@ export const BoardStrokeLiveTransformLayer: React.FC<{
   scrollTop: number;
   clientHeight: number;
   dpr: number;
-  renderStroke: (
-    inkCtx: CanvasRenderingContext2D | null,
-    highlightCtx: CanvasRenderingContext2D | null,
-    stroke: StrokeItem
-  ) => void;
-}> = ({
+  renderStroke: (ctx: CanvasRenderingContext2D, stroke: StrokeItem) => void;
+}> = React.memo(({
   stroke,
   sheetWidth,
   sheetHeight,
@@ -1026,11 +1113,15 @@ export const BoardStrokeLiveTransformLayer: React.FC<{
   renderStroke,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const isHighlighter = stroke.tool === 'highlighter';
+  const strokeLayer = resolveStrokeLayer(stroke);
 
-  const buffer = 320;
-  const layerTop = Math.max(0, Math.floor(scrollTop - buffer));
-  const layerBottom = Math.min(sheetHeight, Math.ceil(scrollTop + clientHeight + buffer));
+  const buffer = 384;
+  const quantStep = 256;
+  const layerTop = Math.max(0, Math.floor((scrollTop - buffer) / quantStep) * quantStep);
+  const layerBottom = Math.min(
+    sheetHeight,
+    Math.ceil((scrollTop + clientHeight + buffer) / quantStep) * quantStep
+  );
   const layerHeight = Math.max(1, layerBottom - layerTop);
 
   useLayoutEffect(() => {
@@ -1050,12 +1141,8 @@ export const BoardStrokeLiveTransformLayer: React.FC<{
     ctx.clearRect(0, 0, sheetWidth, layerHeight);
     ctx.translate(0, -layerTop);
 
-    if (isHighlighter) {
-      renderStroke(null, ctx, stroke);
-    } else {
-      renderStroke(ctx, null, stroke);
-    }
-  }, [dpr, isHighlighter, layerHeight, layerTop, renderStroke, sheetWidth, stroke]);
+    renderStroke(ctx, stroke);
+  }, [dpr, layerHeight, layerTop, renderStroke, sheetWidth, stroke]);
 
   return (
     <canvas
@@ -1069,12 +1156,13 @@ export const BoardStrokeLiveTransformLayer: React.FC<{
         height: `${layerHeight}px`,
         pointerEvents: 'none',
         display: 'block',
-        zIndex: isHighlighter ? 6 : 5,
-        mixBlendMode: isHighlighter ? 'multiply' : undefined,
+        zIndex: getStrokeLayerLiveZIndex(strokeLayer),
       }}
     />
   );
-};
+});
+
+BoardStrokeLiveTransformLayer.displayName = 'BoardStrokeLiveTransformLayer';
 
 /* ───────────────────────── Active Stroke Selection Frame & Floating Toolbar ───────────────────────── */
 
@@ -1124,9 +1212,12 @@ export const BoardStrokeSelectionOverlay: React.FC<{
     stroke: StrokeItem,
     side: RotateHandleSide
   ) => void;
+  onPreviewStyle?: (strokeId: string, patch: StrokeStylePatch | null) => void;
+  onUpdateStyle: (strokeId: string, patch: StrokeStylePatch, sessionKey?: string) => void;
   onMoveLayer: (strokeId: string, direction: 'forward' | 'backward') => void;
+  onDuplicate: (strokeId: string) => void;
   onDelete: (strokeId: string) => void;
-}> = ({
+}> = React.memo(({
   stroke,
   layerIndex,
   totalStrokes,
@@ -1137,15 +1228,15 @@ export const BoardStrokeSelectionOverlay: React.FC<{
   lockedRotateSide = null,
   onStartResize,
   onStartRotate,
+  onPreviewStyle,
+  onUpdateStyle,
   onMoveLayer,
+  onDuplicate,
   onDelete,
 }) => {
   const metrics = getStrokeMetrics(stroke);
   const box = metrics.transform;
   const rotation = normalizeRotationDeg(box.rotation);
-
-  const canMoveBackward = layerIndex > 0;
-  const canMoveForward = layerIndex >= 0 && layerIndex < totalStrokes - 1;
 
   const handleSide: RotateHandleSide = lockedRotateSide ?? pickRotateHandleSide(box);
   const bounds = metrics.worldBounds;
@@ -1153,14 +1244,6 @@ export const BoardStrokeSelectionOverlay: React.FC<{
 
   const combinedTop = Math.min(bounds.minY, handleWorldPt.y - 16);
   const combinedBottom = Math.max(bounds.maxY, handleWorldPt.y + 16);
-  const showToolbarBelow = combinedTop < 52;
-  const toolbarTop = showToolbarBelow ? combinedBottom + 12 : combinedTop - 10;
-
-  const halfBar = Math.min(196, Math.max(0, sheetWidth / 2 - 8));
-  const toolbarCenterX = Math.max(
-    halfBar,
-    Math.min(Math.max(halfBar, sheetWidth - halfBar), bounds.centerX)
-  );
 
   const rawAngleTipPt = getRotateHandleWorldPoint(box, handleSide, 30);
   const angleTipX = Math.max(
@@ -1248,77 +1331,32 @@ export const BoardStrokeSelectionOverlay: React.FC<{
         </div>
       )}
 
-      {/* Upright Floating Action Bar for Selected Stroke */}
+      {/* Upright Floating Style, Layer & Action Bar for Selected Stroke */}
       {!isRotating && (
-        <div
-          role="toolbar"
-          aria-label="Действия с выбранным штрихом"
-          onPointerDown={(e) => e.stopPropagation()}
-          style={{
-            left: `${toolbarCenterX}px`,
-            top: `${toolbarTop}px`,
-            transform: showToolbarBelow
-              ? 'translateX(-50%)'
-              : 'translate(-50%, -100%)',
-          }}
-          className="pointer-events-auto absolute bg-white/95 backdrop-blur-sm border border-zinc-200 rounded-lg shadow-[0_4px_16px_rgba(0,0,0,0.08)] px-1.5 py-1 flex items-center gap-1 whitespace-nowrap select-none"
-        >
-          <button
-            type="button"
-            disabled={!canMoveBackward}
-            onClick={() => onMoveLayer(stroke.id, 'backward')}
-            title="Переместить штрих назад на слой"
-            aria-label="Переместить штрих назад на слой"
-            className="h-7 px-2 rounded-md inline-flex items-center gap-1 text-xs font-medium text-zinc-700 hover:text-zinc-950 hover:bg-zinc-100 disabled:opacity-35 disabled:pointer-events-none transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <ArrowDown className="w-3.5 h-3.5" />
-            <span>Назад</span>
-          </button>
-
-          <button
-            type="button"
-            disabled={!canMoveForward}
-            onClick={() => onMoveLayer(stroke.id, 'forward')}
-            title="Переместить штрих вперёд на слой"
-            aria-label="Переместить штрих вперёд на слой"
-            className="h-7 px-2 rounded-md inline-flex items-center gap-1 text-xs font-medium text-zinc-700 hover:text-zinc-950 hover:bg-zinc-100 disabled:opacity-35 disabled:pointer-events-none transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <ArrowUp className="w-3.5 h-3.5" />
-            <span>Вперёд</span>
-          </button>
-
-          {totalStrokes > 1 && layerIndex >= 0 && (
-            <span className="px-1 text-[11px] text-zinc-400 font-mono-tabular">
-              {layerIndex + 1}/{totalStrokes}
-            </span>
-          )}
-
-          <div className="w-px h-4 bg-zinc-200 mx-0.5 shrink-0" aria-hidden="true" />
-
-          <span className="px-1.5 text-[11px] text-zinc-500 font-mono-tabular">
-            {Math.round(box.width)}×{Math.round(box.height)}
-            {rotation !== 0 ? ` · ${formatRotationDeg(rotation)}` : ''}
-            {resizeModeHint === 'free'
-              ? ' · свободно'
-              : resizeModeHint === 'proportional'
-              ? ' · пропорц.'
-              : ''}
-          </span>
-
-          <div className="w-px h-4 bg-zinc-200 mx-0.5 shrink-0" aria-hidden="true" />
-
-          <button
-            type="button"
-            onClick={() => onDelete(stroke.id)}
-            title="Удалить штрих (Delete)"
-            aria-label="Удалить штрих"
-            className="h-7 px-2 rounded-md inline-flex items-center gap-1 text-xs font-medium text-zinc-600 hover:text-red-600 hover:bg-red-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <Trash2 className="w-3.5 h-3.5" />
-            <span>Удалить</span>
-          </button>
-        </div>
+        <StrokeFloatingToolbar
+          strokeId={stroke.id}
+          color={stroke.color}
+          opacity={resolveStrokeOpacity(stroke)}
+          layer={resolveStrokeLayer(stroke)}
+          layerIndex={layerIndex}
+          totalStrokesInLayer={totalStrokes}
+          boxWidth={box.width}
+          boxHeight={box.height}
+          rotation={rotation}
+          resizeModeHint={resizeModeHint}
+          anchorCenterX={bounds.centerX}
+          combinedTop={combinedTop}
+          combinedBottom={combinedBottom}
+          sheetWidth={sheetWidth}
+          onPreviewStyle={onPreviewStyle}
+          onUpdateStyle={onUpdateStyle}
+          onMoveLayerOrder={onMoveLayer}
+          onDuplicate={onDuplicate}
+          onDelete={onDelete}
+        />
       )}
     </div>
   );
-};
+});
+
+BoardStrokeSelectionOverlay.displayName = 'BoardStrokeSelectionOverlay';

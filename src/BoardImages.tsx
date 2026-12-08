@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { ArrowDown, ArrowUp, ImageOff, RotateCw, Trash2 } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ArrowDown, ArrowUp, Copy, ImageOff, RotateCw, Trash2 } from 'lucide-react';
 import {
   computeDraggedTransform,
   computeResizedTransform,
@@ -33,6 +33,7 @@ export interface ImageItem {
   name?: string;
   naturalWidth?: number;
   naturalHeight?: number;
+  groupId?: string;
 }
 
 export interface LoadedImageAsset {
@@ -80,6 +81,11 @@ export const normalizeImage = (raw: unknown): ImageItem | null => {
       ? normalizeRotationDeg(img.rotation)
       : 0;
 
+  const groupId =
+    typeof img.groupId === 'string' && img.groupId.trim() && img.groupId.trim().length <= 128
+      ? img.groupId.trim()
+      : undefined;
+
   return {
     id: typeof img.id === 'string' && img.id.trim() ? img.id : createImageId(),
     src: img.src,
@@ -97,6 +103,7 @@ export const normalizeImage = (raw: unknown): ImageItem | null => {
       typeof img.naturalHeight === 'number' && Number.isFinite(img.naturalHeight) && img.naturalHeight > 0
         ? Math.round(img.naturalHeight)
         : undefined,
+    ...(groupId ? { groupId } : {}),
   };
 };
 
@@ -124,25 +131,19 @@ const loadHtmlImage = (src: string): Promise<HTMLImageElement> =>
     img.src = src;
   });
 
-const optimizeImageIfHuge = (
-  img: HTMLImageElement,
-  originalDataUrl: string,
-  mimeType: string,
-  byteSize: number
-): string => {
-  // Keep vector SVGs and potentially animated GIFs untouched
-  if (mimeType === 'image/svg+xml' || mimeType === 'image/gif') {
-    return originalDataUrl;
-  }
+const estimateDataUrlByteLength = (dataUrl: string): number => {
+  const commaIdx = dataUrl.indexOf(',');
+  if (commaIdx === -1) return dataUrl.length;
+  return Math.floor((dataUrl.length - commaIdx - 1) * 0.75);
+};
 
+const downscaleImageToDataUrl = (
+  img: HTMLImageElement,
+  mimeType: string
+): string | null => {
   const nw = img.naturalWidth;
   const nh = img.naturalHeight;
   const maxSide = Math.max(nw, nh);
-
-  if (maxSide <= MAX_STORED_DIMENSION && byteSize <= LARGE_FILE_BYTES) {
-    return originalDataUrl;
-  }
-
   const scale = maxSide > MAX_STORED_DIMENSION ? MAX_STORED_DIMENSION / maxSide : 1;
   const targetW = Math.max(1, Math.round(nw * scale));
   const targetH = Math.max(1, Math.round(nh * scale));
@@ -151,7 +152,11 @@ const optimizeImageIfHuge = (
   canvas.width = targetW;
   canvas.height = targetH;
   const ctx = canvas.getContext('2d');
-  if (!ctx) return originalDataUrl;
+  if (!ctx) {
+    canvas.width = 0;
+    canvas.height = 0;
+    return null;
+  }
 
   ctx.drawImage(img, 0, 0, targetW, targetH);
 
@@ -159,22 +164,48 @@ const optimizeImageIfHuge = (
   const outputMime =
     mimeType === 'image/jpeg' || mimeType === 'image/jpg' ? 'image/jpeg' : 'image/webp';
   try {
-    const encoded = canvas.toDataURL(outputMime, 0.88);
-    return encoded.length < originalDataUrl.length ? encoded : originalDataUrl;
+    return canvas.toDataURL(outputMime, 0.88);
   } catch {
-    return originalDataUrl;
+    return null;
+  } finally {
+    // Release temporary bitmap memory immediately
+    canvas.width = 0;
+    canvas.height = 0;
   }
 };
 
 export const loadImageAssetFromFile = async (file: File): Promise<LoadedImageAsset> => {
-  const dataUrl = await readBlobAsDataUrl(file);
-  const img = await loadHtmlImage(dataUrl);
+  const objectUrl = URL.createObjectURL(file);
+  let img: HTMLImageElement;
+  try {
+    img = await loadHtmlImage(objectUrl);
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+
   const naturalWidth = Math.max(1, img.naturalWidth || 320);
   const naturalHeight = Math.max(1, img.naturalHeight || 240);
-  const optimizedSrc = optimizeImageIfHuge(img, dataUrl, file.type, file.size);
+  const maxSide = Math.max(naturalWidth, naturalHeight);
+  const canDownscale =
+    file.type !== 'image/svg+xml' &&
+    file.type !== 'image/gif' &&
+    (maxSide > MAX_STORED_DIMENSION || file.size > LARGE_FILE_BYTES);
 
+  if (canDownscale) {
+    const encoded = downscaleImageToDataUrl(img, file.type);
+    if (encoded && estimateDataUrlByteLength(encoded) < file.size) {
+      return {
+        src: encoded,
+        naturalWidth,
+        naturalHeight,
+        name: file.name || undefined,
+      };
+    }
+  }
+
+  const originalDataUrl = await readBlobAsDataUrl(file);
   return {
-    src: optimizedSrc,
+    src: originalDataUrl,
     naturalWidth,
     naturalHeight,
     name: file.name || undefined,
@@ -260,11 +291,22 @@ interface BoardImageTileProps {
   isSelected: boolean;
   interactive: boolean;
   strokeHoverCursor?: 'move' | 'pointer' | null;
+  dragOffsetX?: number;
+  dragOffsetY?: number;
   onPointerDown: (e: React.PointerEvent<HTMLDivElement>, image: ImageItem) => void;
 }
 
 const BoardImageTile: React.FC<BoardImageTileProps> = React.memo(
-  ({ image, zIndex, isSelected, interactive, strokeHoverCursor = null, onPointerDown }) => {
+  ({
+    image,
+    zIndex,
+    isSelected,
+    interactive,
+    strokeHoverCursor = null,
+    dragOffsetX = 0,
+    dragOffsetY = 0,
+    onPointerDown,
+  }) => {
     const [loadFailed, setLoadFailed] = useState(false);
 
     useEffect(() => {
@@ -272,6 +314,14 @@ const BoardImageTile: React.FC<BoardImageTileProps> = React.memo(
     }, [image.src]);
 
     const rotation = normalizeRotationDeg(image.rotation ?? 0);
+    const hasOffset = dragOffsetX !== 0 || dragOffsetY !== 0;
+    const transformStyle = hasOffset
+      ? rotation !== 0
+        ? `translate3d(${dragOffsetX}px, ${dragOffsetY}px, 0) rotate(${rotation}deg)`
+        : `translate3d(${dragOffsetX}px, ${dragOffsetY}px, 0)`
+      : rotation !== 0
+      ? `rotate(${rotation}deg)`
+      : undefined;
 
     return (
       <div
@@ -286,8 +336,9 @@ const BoardImageTile: React.FC<BoardImageTileProps> = React.memo(
           top: `${image.y}px`,
           width: `${image.width}px`,
           height: `${image.height}px`,
-          transform: rotation !== 0 ? `rotate(${rotation}deg)` : undefined,
+          transform: transformStyle,
           transformOrigin: 'center center',
+          willChange: hasOffset ? 'transform' : undefined,
           zIndex,
           touchAction: interactive ? 'none' : 'auto',
         }}
@@ -314,6 +365,7 @@ const BoardImageTile: React.FC<BoardImageTileProps> = React.memo(
           <img
             src={image.src}
             alt={image.name ?? 'Изображение на доске'}
+            decoding="async"
             draggable={false}
             referrerPolicy="no-referrer"
             onError={() => setLoadFailed(true)}
@@ -334,8 +386,9 @@ interface InteractionState {
   imageId: string;
   pointerId: number;
   surfaceEl: HTMLElement | null;
-  fallbackSurfaceLeft: number;
-  fallbackSurfaceTop: number;
+  cachedSurfaceLeft: number;
+  cachedSurfaceTop: number;
+  surfaceRectDirty: boolean;
   startBoardX: number;
   startBoardY: number;
   startClientX: number;
@@ -350,23 +403,26 @@ interface InteractionState {
   moved: boolean;
 }
 
-const resolveBoardPoint = (
-  surfaceEl: HTMLElement | null,
-  fallbackLeft: number,
-  fallbackTop: number,
+const resolveBoardPointCached = (
+  state: Pick<
+    InteractionState,
+    'surfaceEl' | 'cachedSurfaceLeft' | 'cachedSurfaceTop' | 'surfaceRectDirty'
+  >,
   clientX: number,
   clientY: number
-): { x: number; y: number } => {
-  if (surfaceEl) {
-    const rect = surfaceEl.getBoundingClientRect();
-    return {
-      x: clientX - rect.left,
-      y: clientY - rect.top,
-    };
+): { x: number; y: number; left: number; top: number } => {
+  let left = state.cachedSurfaceLeft;
+  let top = state.cachedSurfaceTop;
+  if (state.surfaceEl && state.surfaceRectDirty) {
+    const rect = state.surfaceEl.getBoundingClientRect();
+    left = rect.left;
+    top = rect.top;
   }
   return {
-    x: clientX - fallbackLeft,
-    y: clientY - fallbackTop,
+    x: clientX - left,
+    y: clientY - top,
+    left,
+    top,
   };
 };
 
@@ -401,6 +457,7 @@ export const useBoardImageInteraction = ({
   onCommitImageTransform,
   onRequestExpandSheet,
 }: Omit<BoardImagesProps, 'onDeleteImage' | 'onMoveImageLayer'>) => {
+  const [isInteracting, setIsInteracting] = useState(false);
   const [draftTransform, setDraftTransform] = useState<{
     id: string;
     transform: ImageTransform;
@@ -413,6 +470,12 @@ export const useBoardImageInteraction = ({
   const interactionRef = useRef<InteractionState | null>(null);
   const draftTransformRef = useRef<{ id: string; transform: ImageTransform } | null>(null);
   draftTransformRef.current = draftTransform;
+  const moveRafRef = useRef<number | null>(null);
+  const pendingPointerRef = useRef<{
+    clientX: number;
+    clientY: number;
+    shiftKey: boolean;
+  } | null>(null);
 
   const sheetWidthRef = useRef(sheetWidth);
   sheetWidthRef.current = sheetWidth;
@@ -429,19 +492,17 @@ export const useBoardImageInteraction = ({
       state.shiftKey = shiftKey;
 
       if (state.mode === 'rotate') {
-        setRotateSnapHint(shiftKey);
+        setRotateSnapHint((prev) => (prev === shiftKey ? prev : shiftKey));
       }
 
       const clientDx = clientX - state.startClientX;
       const clientDy = clientY - state.startClientY;
 
-      const boardPt = resolveBoardPoint(
-        state.surfaceEl,
-        state.fallbackSurfaceLeft,
-        state.fallbackSurfaceTop,
-        clientX,
-        clientY
-      );
+      const boardPt = resolveBoardPointCached(state, clientX, clientY);
+      state.cachedSurfaceLeft = boardPt.left;
+      state.cachedSurfaceTop = boardPt.top;
+      state.surfaceRectDirty = false;
+
       const dx = boardPt.x - state.startBoardX;
       const dy = boardPt.y - state.startBoardY;
 
@@ -472,7 +533,8 @@ export const useBoardImageInteraction = ({
           sheetWidthRef.current
         );
       } else if (state.mode === 'resize') {
-        setResizeModeHint(shiftKey ? 'free' : 'proportional');
+        const nextHint = shiftKey ? 'free' : 'proportional';
+        setResizeModeHint((prev) => (prev === nextHint ? prev : nextHint));
         nextTransform = computeResizedTransform(
           state.initialTransform,
           state.corner!,
@@ -517,9 +579,23 @@ export const useBoardImageInteraction = ({
 
   const endInteraction = useCallback(
     (commit: boolean) => {
+      if (moveRafRef.current !== null) {
+        window.cancelAnimationFrame(moveRafRef.current);
+        moveRafRef.current = null;
+      }
+      const pending = pendingPointerRef.current;
+      pendingPointerRef.current = null;
+      if (commit && pending && interactionRef.current) {
+        applyInteractionAt(pending.clientX, pending.clientY, pending.shiftKey);
+      }
+
       const state = interactionRef.current;
-      if (!state) return;
+      if (!state) {
+        setIsInteracting(false);
+        return;
+      }
       interactionRef.current = null;
+      setIsInteracting(false);
       setResizeModeHint(null);
       setIsRotating(false);
       setRotateSnapHint(false);
@@ -533,21 +609,48 @@ export const useBoardImageInteraction = ({
         onCommitImageTransform(state.imageId, finalDraft.transform);
       }
     },
-    [onCommitImageTransform]
+    [applyInteractionAt, onCommitImageTransform]
   );
 
-  // Global pointer & Shift key listeners during active drag/resize/rotate
+  // Attach global pointer & Shift key listeners ONLY during an active drag/resize/rotate gesture
   useEffect(() => {
+    if (!isInteracting) return;
+
+    const markSurfaceRectDirty = () => {
+      if (interactionRef.current) {
+        interactionRef.current.surfaceRectDirty = true;
+      }
+    };
+
     const handlePointerMove = (e: PointerEvent) => {
       const state = interactionRef.current;
       if (!state || e.pointerId !== state.pointerId) return;
       e.preventDefault();
-      applyInteractionAt(e.clientX, e.clientY, e.shiftKey);
+      pendingPointerRef.current = {
+        clientX: e.clientX,
+        clientY: e.clientY,
+        shiftKey: e.shiftKey,
+      };
+      if (moveRafRef.current === null) {
+        moveRafRef.current = window.requestAnimationFrame(() => {
+          moveRafRef.current = null;
+          const latest = pendingPointerRef.current;
+          pendingPointerRef.current = null;
+          if (latest) {
+            applyInteractionAt(latest.clientX, latest.clientY, latest.shiftKey);
+          }
+        });
+      }
     };
 
     const handlePointerUp = (e: PointerEvent) => {
       const state = interactionRef.current;
       if (!state || e.pointerId !== state.pointerId) return;
+      pendingPointerRef.current = {
+        clientX: e.clientX,
+        clientY: e.clientY,
+        shiftKey: e.shiftKey,
+      };
       endInteraction(true);
     };
 
@@ -574,15 +677,23 @@ export const useBoardImageInteraction = ({
     window.addEventListener('pointercancel', handlePointerCancel);
     window.addEventListener('keydown', handleShiftToggle);
     window.addEventListener('keyup', handleShiftToggle);
+    window.addEventListener('scroll', markSurfaceRectDirty, true);
+    window.addEventListener('resize', markSurfaceRectDirty);
 
     return () => {
+      if (moveRafRef.current !== null) {
+        window.cancelAnimationFrame(moveRafRef.current);
+        moveRafRef.current = null;
+      }
       window.removeEventListener('pointermove', handlePointerMove);
       window.removeEventListener('pointerup', handlePointerUp);
       window.removeEventListener('pointercancel', handlePointerCancel);
       window.removeEventListener('keydown', handleShiftToggle);
       window.removeEventListener('keyup', handleShiftToggle);
+      window.removeEventListener('scroll', markSurfaceRectDirty, true);
+      window.removeEventListener('resize', markSurfaceRectDirty);
     };
-  }, [applyInteractionAt, endInteraction]);
+  }, [isInteracting, applyInteractionAt, endInteraction]);
 
   // Cancel any in-flight drag/resize/rotate if tool changes away from cursor
   useEffect(() => {
@@ -598,13 +709,13 @@ export const useBoardImageInteraction = ({
     clientY: number
   ) => {
     const surfaceEl = targetEl.closest('[data-board-surface="true"]') as HTMLElement | null;
-    let fallbackSurfaceLeft = 0;
-    let fallbackSurfaceTop = 0;
+    let cachedSurfaceLeft = 0;
+    let cachedSurfaceTop = 0;
 
     if (surfaceEl) {
       const rect = surfaceEl.getBoundingClientRect();
-      fallbackSurfaceLeft = rect.left;
-      fallbackSurfaceTop = rect.top;
+      cachedSurfaceLeft = rect.left;
+      cachedSurfaceTop = rect.top;
     } else {
       const boxEl =
         (targetEl.closest('[data-board-image-selection-frame="true"]') as HTMLElement | null) ??
@@ -613,25 +724,18 @@ export const useBoardImageInteraction = ({
         const boxRect = boxEl.getBoundingClientRect();
         const boxCenterClientX = boxRect.left + boxRect.width / 2;
         const boxCenterClientY = boxRect.top + boxRect.height / 2;
-        fallbackSurfaceLeft = boxCenterClientX - (image.x + image.width / 2);
-        fallbackSurfaceTop = boxCenterClientY - (image.y + image.height / 2);
+        cachedSurfaceLeft = boxCenterClientX - (image.x + image.width / 2);
+        cachedSurfaceTop = boxCenterClientY - (image.y + image.height / 2);
       }
     }
 
-    const startPt = resolveBoardPoint(
-      surfaceEl,
-      fallbackSurfaceLeft,
-      fallbackSurfaceTop,
-      clientX,
-      clientY
-    );
-
     return {
       surfaceEl,
-      fallbackSurfaceLeft,
-      fallbackSurfaceTop,
-      startBoardX: startPt.x,
-      startBoardY: startPt.y,
+      cachedSurfaceLeft,
+      cachedSurfaceTop,
+      surfaceRectDirty: false,
+      startBoardX: clientX - cachedSurfaceLeft,
+      startBoardY: clientY - cachedSurfaceTop,
     };
   };
 
@@ -659,6 +763,7 @@ export const useBoardImageInteraction = ({
         initialTransform: toImageTransform(image),
         moved: false,
       };
+      setIsInteracting(true);
     },
     [activeTool, onSelectImage]
   );
@@ -688,6 +793,7 @@ export const useBoardImageInteraction = ({
         moved: false,
       };
       setResizeModeHint(e.shiftKey ? 'free' : 'proportional');
+      setIsInteracting(true);
     },
     [activeTool]
   );
@@ -730,24 +836,58 @@ export const useBoardImageInteraction = ({
       setLockedRotateSide(side);
       setIsRotating(true);
       setRotateSnapHint(e.shiftKey);
+      setIsInteracting(true);
     },
     [activeTool]
   );
 
-  const resolvedImages = images.map((img) =>
-    draftTransform && draftTransform.id === img.id
-      ? { ...img, ...draftTransform.transform }
-      : img
+  // Keep image items un-mutated during pure drag so BoardImageTile translates via GPU transform
+  const singleDragOffset = useMemo(() => {
+    if (!draftTransform) return null;
+    const baseImg = images.find((img) => img.id === draftTransform.id);
+    if (!baseImg) return null;
+    const baseRot = normalizeRotationDeg(baseImg.rotation ?? 0);
+    if (
+      baseImg.width === draftTransform.transform.width &&
+      baseImg.height === draftTransform.transform.height &&
+      baseRot === draftTransform.transform.rotation
+    ) {
+      return {
+        id: draftTransform.id,
+        dx: draftTransform.transform.x - baseImg.x,
+        dy: draftTransform.transform.y - baseImg.y,
+      };
+    }
+    return null;
+  }, [images, draftTransform]);
+
+  const underlayImages = useMemo(() => {
+    if (!draftTransform || singleDragOffset) return images;
+    return images.map((img) =>
+      img.id === draftTransform.id ? { ...img, ...draftTransform.transform } : img
+    );
+  }, [images, draftTransform, singleDragOffset]);
+
+  const selectedIndex = useMemo(
+    () =>
+      selectedImageId !== null
+        ? images.findIndex((img) => img.id === selectedImageId)
+        : -1,
+    [images, selectedImageId]
   );
 
-  const selectedIndex =
-    selectedImageId !== null
-      ? resolvedImages.findIndex((img) => img.id === selectedImageId)
-      : -1;
-  const selectedImage = selectedIndex >= 0 ? resolvedImages[selectedIndex] : null;
+  const selectedImage = useMemo(() => {
+    if (selectedIndex < 0) return null;
+    const base = images[selectedIndex];
+    if (draftTransform && draftTransform.id === base.id) {
+      return { ...base, ...draftTransform.transform };
+    }
+    return base;
+  }, [images, selectedIndex, draftTransform]);
 
   return {
-    resolvedImages,
+    resolvedImages: underlayImages,
+    singleDragOffset,
     selectedImage,
     selectedIndex,
     resizeModeHint,
@@ -765,31 +905,64 @@ export const useBoardImageInteraction = ({
 export const BoardImagesUnderlay: React.FC<{
   images: ImageItem[];
   selectedImageId: string | null;
+  multiSelectedImageIds?: ReadonlySet<string> | null;
+  groupDragOffset?: { dx: number; dy: number } | null;
+  singleDragOffset?: { id: string; dx: number; dy: number } | null;
   interactive: boolean;
   strokeHoverCursor?: 'move' | 'pointer' | null;
   onImagePointerDown: (e: React.PointerEvent<HTMLDivElement>, image: ImageItem) => void;
-}> = ({ images, selectedImageId, interactive, strokeHoverCursor = null, onImagePointerDown }) => {
+}> = React.memo(({
+  images,
+  selectedImageId,
+  multiSelectedImageIds = null,
+  groupDragOffset = null,
+  singleDragOffset = null,
+  interactive,
+  strokeHoverCursor = null,
+  onImagePointerDown,
+}) => {
   if (images.length === 0) return null;
 
   return (
     <div
       aria-label="Картинки на доске"
-      className="absolute inset-0 z-[1] isolate pointer-events-none overflow-hidden"
+      className="absolute inset-0 z-[3] isolate pointer-events-none overflow-hidden"
     >
-      {images.map((image, index) => (
-        <BoardImageTile
-          key={image.id}
-          image={image}
-          zIndex={index + 1}
-          isSelected={image.id === selectedImageId}
-          interactive={interactive}
-          strokeHoverCursor={strokeHoverCursor}
-          onPointerDown={onImagePointerDown}
-        />
-      ))}
+      {images.map((image, index) => {
+        const isMultiSelected = Boolean(multiSelectedImageIds?.has(image.id));
+        const isSelected = image.id === selectedImageId || isMultiSelected;
+        const offsetX =
+          isMultiSelected && groupDragOffset
+            ? groupDragOffset.dx
+            : singleDragOffset && singleDragOffset.id === image.id
+            ? singleDragOffset.dx
+            : 0;
+        const offsetY =
+          isMultiSelected && groupDragOffset
+            ? groupDragOffset.dy
+            : singleDragOffset && singleDragOffset.id === image.id
+            ? singleDragOffset.dy
+            : 0;
+
+        return (
+          <BoardImageTile
+            key={image.id}
+            image={image}
+            zIndex={index + 1}
+            isSelected={isSelected}
+            interactive={interactive}
+            strokeHoverCursor={strokeHoverCursor}
+            dragOffsetX={offsetX}
+            dragOffsetY={offsetY}
+            onPointerDown={onImagePointerDown}
+          />
+        );
+      })}
     </div>
   );
-};
+});
+
+BoardImagesUnderlay.displayName = 'BoardImagesUnderlay';
 
 const CORNER_HANDLES: Array<{
   corner: ResizeCorner;
@@ -838,8 +1011,9 @@ export const BoardImageSelectionOverlay: React.FC<{
     side: RotateHandleSide
   ) => void;
   onMoveLayer: (imageId: string, direction: 'forward' | 'backward') => void;
+  onDuplicate: (imageId: string) => void;
   onDelete: (imageId: string) => void;
-}> = ({
+}> = React.memo(({
   image,
   layerIndex,
   totalImages,
@@ -851,6 +1025,7 @@ export const BoardImageSelectionOverlay: React.FC<{
   onStartResize,
   onStartRotate,
   onMoveLayer,
+  onDuplicate,
   onDelete,
 }) => {
   const canMoveBackward = layerIndex > 0;
@@ -868,7 +1043,7 @@ export const BoardImageSelectionOverlay: React.FC<{
   const toolbarTop = showToolbarBelow ? combinedBottom + 12 : combinedTop - 10;
 
   // Keep the upright floating toolbar horizontally inside the sheet
-  const halfBar = Math.min(196, Math.max(0, sheetWidth / 2 - 8));
+  const halfBar = Math.min(252, Math.max(0, sheetWidth / 2 - 8));
   const toolbarCenterX = Math.max(
     halfBar,
     Math.min(Math.max(halfBar, sheetWidth - halfBar), bounds.centerX)
@@ -1022,6 +1197,17 @@ export const BoardImageSelectionOverlay: React.FC<{
 
           <button
             type="button"
+            onClick={() => onDuplicate(image.id)}
+            title="Дублировать картинку"
+            aria-label="Дублировать картинку"
+            className="h-7 px-2 rounded-md inline-flex items-center gap-1 text-xs font-medium text-zinc-700 hover:text-zinc-950 hover:bg-zinc-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Copy className="w-3.5 h-3.5" />
+            <span>Дублировать</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => onDelete(image.id)}
             title="Удалить картинку (Delete)"
             aria-label="Удалить картинку"
@@ -1034,4 +1220,6 @@ export const BoardImageSelectionOverlay: React.FC<{
       )}
     </div>
   );
-};
+});
+
+BoardImageSelectionOverlay.displayName = 'BoardImageSelectionOverlay';

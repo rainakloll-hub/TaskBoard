@@ -5,7 +5,9 @@ import path from 'path';
 import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
-export default defineConfig(() => {
+export default defineConfig(({mode}) => {
+  const isProd = mode === 'production';
+
   return {
     plugins: [
       react(),
@@ -106,8 +108,8 @@ export default defineConfig(() => {
           if (error) {
             return;
           }
-          const distDir = path.resolve(__dirname, 'dist');
-          const srcAssets = path.resolve(__dirname, 'src/assets');
+          const distDir = path.resolve(import.meta.dirname, 'dist');
+          const srcAssets = path.resolve(import.meta.dirname, 'src/assets');
           const distAssets = path.resolve(distDir, 'src/assets');
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
@@ -115,9 +117,42 @@ export default defineConfig(() => {
         },
       },
     ],
+    build: {
+      minify: isProd ? 'oxc' : false,
+      cssMinify: isProd ? 'lightningcss' : false,
+      sourcemap: false,
+      emptyOutDir: true,
+      assetsInlineLimit: 4096,
+      rolldownOptions: {
+        output: {
+          comments: {
+            legal: false,
+          },
+          codeSplitting: {
+            groups: [
+              {
+                name: 'react-vendor',
+                test: /[\\/]node_modules[\\/](react|react-dom|scheduler)[\\/]/,
+                priority: 30,
+              },
+              {
+                name: 'firebase',
+                test: /[\\/]node_modules[\\/]@?firebase[\\/]/,
+                priority: 20,
+              },
+              {
+                name: 'icons',
+                test: /[\\/]node_modules[\\/]lucide-react[\\/]/,
+                priority: 10,
+              },
+            ],
+          },
+        },
+      },
+    },
     resolve: {
       alias: {
-        '@': path.resolve(__dirname, '.'),
+        '@': path.resolve(import.meta.dirname, '.'),
       },
     },
     server: {

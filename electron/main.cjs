@@ -5,8 +5,9 @@ const fs = require('fs');
 const http = require('http');
 const path = require('path');
 const { pathToFileURL } = require('url');
-const { app, BrowserWindow, dialog, ipcMain, net, protocol, shell } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, net, protocol, safeStorage, shell } = require('electron');
 const { setupAppUpdater } = require('./updater.cjs');
+const { setupGoogleSessionStore } = require('./googleSessionStore.cjs');
 
 const APP_SCHEME = 'app';
 const APP_HOST = 'list.local';
@@ -41,9 +42,11 @@ if (!hasSingleInstanceLock) {
 }
 
 let mainWindow = null;
+let appUpdater = null;
 let allowedFoldersMap = null;
 let activeGoogleAuthSession = null;
 let lastLoopbackCleanupPromise = Promise.resolve();
+const lastAutosaveFileByProjectId = new Map();
 
 function buildCleanChromeUserAgent(rawUa) {
   const fallbackChrome = process.versions.chrome || '134.0.0.0';
@@ -82,6 +85,7 @@ function closeHttpServerAsync(server) {
       resolve();
     };
     const fallbackTimer = setTimeout(finish, 400);
+    fallbackTimer.unref?.();
     try {
       server.once('close', () => {
         clearTimeout(fallbackTimer);
@@ -168,13 +172,14 @@ async function bindAuthorizedLoopbackPort(requestHandler) {
   throw error;
 }
 
-function buildLoopbackAuthHtml({ clientId, scopes, nonce, origin }) {
+function buildLoopbackAuthHtml({ clientId, scopes, nonce, origin, loginHint }) {
   const safeConfigJson = JSON.stringify({
     clientId,
     scope: scopes.join(' '),
     driveScope: DRIVE_FILE_SCOPE,
     nonce,
     callbackUrl: `${origin}/callback`,
+    loginHint: loginHint || '',
   }).replace(/</g, '\\u003c');
 
   return `<!doctype html>
@@ -343,7 +348,8 @@ function buildLoopbackAuthHtml({ clientId, scopes, nonce, origin }) {
         client_id: CFG.clientId,
         scope: CFG.scope,
         include_granted_scopes: false,
-        prompt: 'select_account',
+        prompt: CFG.loginHint ? '' : 'select_account',
+        hint: CFG.loginHint || undefined,
         callback: async (resp) => {
           if (resp && resp.error) {
             loginBtn.disabled = false;
@@ -413,8 +419,9 @@ function buildLoopbackAuthHtml({ clientId, scopes, nonce, origin }) {
       loginBtn.disabled = true;
       btnText.textContent = 'Ожидание ответа Google…';
       tokenClient.requestAccessToken({
-        prompt: forceConsent ? 'consent' : 'select_account',
+        prompt: forceConsent ? 'consent' : CFG.loginHint ? '' : 'select_account',
         include_granted_scopes: false,
+        hint: CFG.loginHint || undefined,
       });
     });
 
@@ -457,7 +464,7 @@ function cancelActiveGoogleAuth(reasonCode = 'auth/user-cancelled', reasonMessag
   return true;
 }
 
-async function startLoopbackGoogleAuth({ oAuthClientId, scopes }) {
+async function startLoopbackGoogleAuth({ oAuthClientId, scopes, loginHint }) {
   cancelActiveGoogleAuth('auth/cancelled-popup-request', 'Предыдущий запрос входа в Google заменён новым.');
   await lastLoopbackCleanupPromise;
 
@@ -521,6 +528,7 @@ async function startLoopbackGoogleAuth({ oAuthClientId, scopes }) {
           scopes,
           nonce,
           origin,
+          loginHint,
         });
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
         res.end(html);
@@ -569,10 +577,16 @@ async function startLoopbackGoogleAuth({ oAuthClientId, scopes }) {
           focusMainWindow();
 
           if (parsed.status === 'ok' && typeof parsed.accessToken === 'string' && parsed.accessToken) {
+            const rawExpiresIn = Number(parsed.expiresIn);
+            const expiresIn =
+              Number.isFinite(rawExpiresIn) && rawExpiresIn > 0
+                ? Math.min(Math.floor(rawExpiresIn), 86400)
+                : 3600;
             finish({
               ok: true,
               accessToken: parsed.accessToken,
               scope: typeof parsed.scope === 'string' ? parsed.scope : '',
+              expiresIn,
             });
           } else {
             finish({
@@ -612,6 +626,7 @@ async function startLoopbackGoogleAuth({ oAuthClientId, scopes }) {
             error: 'Время ожидания входа в браузере истекло (3 мин). Попробуйте войти снова.',
           });
         }, GOOGLE_AUTH_TIMEOUT_MS);
+        timeoutId.unref?.();
 
         const authPageUrl = `${origin}/auth?nonce=${encodeURIComponent(nonce)}`;
         shell.openExternal(authPageUrl).catch((openErr) => {
@@ -925,17 +940,22 @@ function registerIpcHandlers() {
 
       await writeFileAtomic(targetPath, json);
 
-      // Remove stale autosave file if project was renamed
-      const suffixTag = ` (${sanitizeProjectIdSuffix(projectId)}).board.json`;
-      try {
-        const entries = await fs.promises.readdir(autosaveDir);
-        for (const entry of entries) {
-          if (entry !== fileName && entry.endsWith(suffixTag)) {
-            await fs.promises.unlink(path.join(autosaveDir, entry)).catch(() => {});
+      // Remove stale autosave file only on first save in session or if project was renamed
+      const safeProjectKey = sanitizeProjectIdSuffix(projectId);
+      const prevFileName = lastAutosaveFileByProjectId.get(safeProjectKey);
+      if (prevFileName !== fileName) {
+        const suffixTag = ` (${safeProjectKey}).board.json`;
+        try {
+          const entries = await fs.promises.readdir(autosaveDir);
+          for (const entry of entries) {
+            if (entry !== fileName && entry.endsWith(suffixTag)) {
+              await fs.promises.unlink(path.join(autosaveDir, entry)).catch(() => {});
+            }
           }
+        } catch {
+          // Ignore cleanup errors
         }
-      } catch {
-        // Ignore cleanup errors
+        lastAutosaveFileByProjectId.set(safeProjectKey, fileName);
       }
 
       return { ok: true, filePath: targetPath, fileName };
@@ -1039,7 +1059,10 @@ function registerIpcHandlers() {
       ])
     );
 
-    return startLoopbackGoogleAuth({ oAuthClientId, scopes });
+    const rawHint = typeof payload?.loginHint === 'string' ? payload.loginHint : '';
+    const loginHint = rawHint.replace(/[\x00-\x1F\x7F]+/g, '').trim().slice(0, 254);
+
+    return startLoopbackGoogleAuth({ oAuthClientId, scopes, loginHint });
   });
 
   ipcMain.handle('list:google-sign-in-cancel', async (event) => {
@@ -1055,7 +1078,7 @@ function registerIpcHandlers() {
 }
 
 function registerAppProtocol() {
-  protocol.handle(APP_SCHEME, (request) => {
+  protocol.handle(APP_SCHEME, async (request) => {
     const reqUrl = new URL(request.url);
     const decodedPath = decodeURIComponent(reqUrl.pathname || '/');
     const relativePath = decodedPath === '/' ? 'index.html' : decodedPath.replace(/^\/+/, '');
@@ -1064,8 +1087,17 @@ function registerAppProtocol() {
     const isInsideDist =
       targetPath === DIST_DIR || targetPath.startsWith(DIST_DIR + path.sep);
 
-    if (!isInsideDist || !fs.existsSync(targetPath) || fs.statSync(targetPath).isDirectory()) {
+    if (!isInsideDist) {
       targetPath = path.join(DIST_DIR, 'index.html');
+    } else {
+      try {
+        const stat = await fs.promises.stat(targetPath);
+        if (stat.isDirectory()) {
+          targetPath = path.join(DIST_DIR, 'index.html');
+        }
+      } catch {
+        targetPath = path.join(DIST_DIR, 'index.html');
+      }
     }
 
     return net.fetch(pathToFileURL(targetPath).toString());
@@ -1115,6 +1147,7 @@ function createMainWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
+      backgroundThrottling: true,
     },
   });
 
@@ -1176,7 +1209,13 @@ app.whenReady().then(() => {
   loadAllowedFoldersMap();
   registerAppProtocol();
   registerIpcHandlers();
-  setupAppUpdater({
+  setupGoogleSessionStore({
+    ipcMain,
+    safeStorage,
+    getAppDataRootDir,
+    isTrustedIpcEvent,
+  });
+  appUpdater = setupAppUpdater({
     app,
     ipcMain,
     dialog,
@@ -1198,3 +1237,10 @@ app.on('window-all-closed', () => {
     app.quit();
   }
 });
+
+app.on('will-quit', () => {
+  appUpdater?.dispose?.();
+  appUpdater = null;
+  cancelActiveGoogleAuth('auth/app-quit', 'Приложение завершает работу.');
+});
+

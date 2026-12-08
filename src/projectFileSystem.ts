@@ -66,6 +66,36 @@ export interface DesktopUpdateActionResult {
   error?: string;
 }
 
+export interface DesktopGoogleSessionUser {
+  uid: string;
+  email: string | null;
+  displayName: string | null;
+  photoURL: string | null;
+}
+
+export interface DesktopGoogleSessionData {
+  user: DesktopGoogleSessionUser;
+  accessToken: string | null;
+  expiresAt: number;
+}
+
+export interface DesktopGoogleSessionLoadResult {
+  ok: boolean;
+  session?: DesktopGoogleSessionData | null;
+  error?: string;
+}
+
+export interface DesktopGoogleSessionSaveResult {
+  ok: boolean;
+  encrypted?: boolean;
+  error?: string;
+}
+
+export interface DesktopGoogleSessionClearResult {
+  ok: boolean;
+  error?: string;
+}
+
 export interface ListDesktopBridge {
   isElectron: true;
   getAutosaveDir: () => Promise<DesktopPathResult>;
@@ -85,14 +115,21 @@ export interface ListDesktopBridge {
   signInWithGoogle?: (payload: {
     oAuthClientId: string;
     scopes: string[];
+    loginHint?: string;
   }) => Promise<{
     ok: boolean;
     accessToken?: string;
     scope?: string;
+    expiresIn?: number;
     code?: string;
     error?: string;
   }>;
   cancelGoogleSignIn?: () => Promise<{ ok: boolean }>;
+  loadGoogleSession?: () => Promise<DesktopGoogleSessionLoadResult>;
+  saveGoogleSession?: (
+    payload: DesktopGoogleSessionData
+  ) => Promise<DesktopGoogleSessionSaveResult>;
+  clearGoogleSession?: () => Promise<DesktopGoogleSessionClearResult>;
   getAppVersion?: () => Promise<DesktopVersionResult>;
   getUpdateState?: () => Promise<DesktopUpdateActionResult>;
   checkForUpdates?: () => Promise<DesktopUpdateActionResult>;
@@ -137,6 +174,20 @@ export interface PersistProjectFilesResult {
 
 const webDirHandlesCache = new Map<string, WebDirectoryHandleLike>();
 const projectWriteQueue = new Map<string, Promise<unknown>>();
+const lastAutosavedSnapshots = new Map<
+  string,
+  { project: Project; targetDir: string | undefined }
+>();
+const latestQueuedAutosaves = new Map<
+  string,
+  { token: number; project: Project }
+>();
+let autosaveQueueSeq = 0;
+
+export const clearProjectAutosaveCache = (projectId: string): void => {
+  lastAutosavedSnapshots.delete(projectId);
+  latestQueuedAutosaves.delete(projectId);
+};
 
 export const getDesktopBridge = (): ListDesktopBridge | null => {
   if (typeof window === 'undefined') return null;
@@ -193,6 +244,7 @@ const getWebDirHandle = async (projectId: string): Promise<WebDirectoryHandleLik
 
 export const clearProjectWebDirHandle = async (projectId: string): Promise<void> => {
   webDirHandlesCache.delete(projectId);
+  clearProjectAutosaveCache(projectId);
   try {
     await deleteProjectDirHandleFromIndexedDb(projectId);
   } catch {
@@ -234,6 +286,47 @@ export const openDesktopFolder = async (dirPath: string): Promise<DesktopPathRes
     return await bridge.openFolder(dirPath);
   } catch {
     return { ok: false, error: 'Не удалось открыть выбранную папку.' };
+  }
+};
+
+export const loadDesktopGoogleSession = async (): Promise<DesktopGoogleSessionData | null> => {
+  const bridge = getDesktopBridge();
+  if (!bridge || typeof bridge.loadGoogleSession !== 'function') {
+    return null;
+  }
+  try {
+    const res = await bridge.loadGoogleSession();
+    return res && res.ok && res.session ? res.session : null;
+  } catch {
+    return null;
+  }
+};
+
+export const saveDesktopGoogleSession = async (
+  session: DesktopGoogleSessionData
+): Promise<boolean> => {
+  const bridge = getDesktopBridge();
+  if (!bridge || typeof bridge.saveGoogleSession !== 'function') {
+    return false;
+  }
+  try {
+    const res = await bridge.saveGoogleSession(session);
+    return Boolean(res && res.ok);
+  } catch {
+    return false;
+  }
+};
+
+export const clearDesktopGoogleSession = async (): Promise<boolean> => {
+  const bridge = getDesktopBridge();
+  if (!bridge || typeof bridge.clearGoogleSession !== 'function') {
+    return false;
+  }
+  try {
+    const res = await bridge.clearGoogleSession();
+    return Boolean(res && res.ok);
+  } catch {
+    return false;
   }
 };
 
@@ -330,8 +423,56 @@ export const persistProjectFilesToDisk = (
     existingFileHandle?: SaveFileHandleLike;
     skipProjectFolder?: boolean;
   }
-): Promise<PersistProjectFilesResult> =>
-  enqueueProjectWrite(project.id, async () => {
+): Promise<PersistProjectFilesResult> => {
+  const targetDir = options.skipProjectFolder ? undefined : project.localSaveDir;
+
+  if (options.mode === 'autosave') {
+    const prevSnap = lastAutosavedSnapshots.get(project.id);
+    if (
+      prevSnap &&
+      prevSnap.project === project &&
+      prevSnap.targetDir === targetDir &&
+      !latestQueuedAutosaves.has(project.id)
+    ) {
+      return Promise.resolve({
+        autosaveOk: true,
+        folderSaved: Boolean(targetDir),
+        ...(targetDir ? { folderPath: targetDir } : {}),
+      });
+    }
+  }
+
+  let queuedToken = 0;
+  if (options.mode === 'autosave') {
+    autosaveQueueSeq = (autosaveQueueSeq + 1) % 1_000_000_000;
+    queuedToken = autosaveQueueSeq;
+    latestQueuedAutosaves.set(project.id, { token: queuedToken, project });
+  }
+
+  return enqueueProjectWrite(project.id, async () => {
+    if (options.mode === 'autosave') {
+      const latest = latestQueuedAutosaves.get(project.id);
+      if (latest && latest.token !== queuedToken) {
+        // Superseded by a newer queued autosave for the same project
+        return {
+          autosaveOk: true,
+          folderSaved: false,
+        };
+      }
+      if (latest && latest.token === queuedToken) {
+        latestQueuedAutosaves.delete(project.id);
+      }
+
+      const prevSnap = lastAutosavedSnapshots.get(project.id);
+      if (prevSnap && prevSnap.project === project && prevSnap.targetDir === targetDir) {
+        return {
+          autosaveOk: true,
+          folderSaved: Boolean(targetDir),
+          ...(targetDir ? { folderPath: targetDir } : {}),
+        };
+      }
+    }
+
     const bridge = getDesktopBridge();
     const { fileName, json } = serializeProjectToJson(project);
 
@@ -355,6 +496,9 @@ export const persistProjectFilesToDisk = (
       }
 
       if (options.skipProjectFolder || !project.localSaveDir) {
+        if (autosaveOk) {
+          lastAutosavedSnapshots.set(project.id, { project, targetDir });
+        }
         return {
           autosaveOk,
           autosaveError,
@@ -369,6 +513,9 @@ export const persistProjectFilesToDisk = (
           json,
         });
         if (folderRes.ok) {
+          if (autosaveOk) {
+            lastAutosavedSnapshots.set(project.id, { project, targetDir });
+          }
           return {
             autosaveOk,
             autosaveError,
@@ -397,7 +544,7 @@ export const persistProjectFilesToDisk = (
     }
 
     // Web version: update linked FileSystemDirectoryHandle without dialogs
-    if (project.localSaveDir) {
+    if (project.localSaveDir && !options.skipProjectFolder) {
       const dirHandle = await getWebDirHandle(project.id);
       if (dirHandle) {
         const writeRes = await writeJsonToWebDirHandle(
@@ -407,6 +554,7 @@ export const persistProjectFilesToDisk = (
           options.mode === 'manual'
         );
         if (writeRes.ok) {
+          lastAutosavedSnapshots.set(project.id, { project, targetDir });
           return {
             autosaveOk: true,
             folderSaved: true,
@@ -441,6 +589,7 @@ export const persistProjectFilesToDisk = (
         const writable = await options.existingFileHandle.createWritable();
         await writable.write(json);
         await writable.close();
+        lastAutosavedSnapshots.set(project.id, { project, targetDir });
         return {
           autosaveOk: true,
           folderSaved: true,
@@ -452,8 +601,10 @@ export const persistProjectFilesToDisk = (
       }
     }
 
+    lastAutosavedSnapshots.set(project.id, { project, targetDir });
     return {
       autosaveOk: true,
       folderSaved: false,
     };
   });
+};

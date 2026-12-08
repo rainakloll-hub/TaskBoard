@@ -86,7 +86,7 @@ export interface BoardsSidebarProps {
   onGoogleSignOut: () => void;
 }
 
-export const BoardsSidebar: React.FC<BoardsSidebarProps> = ({
+export const BoardsSidebar: React.FC<BoardsSidebarProps> = React.memo(({
   boards,
   activeBoardId,
   editingBoardId,
@@ -463,6 +463,7 @@ export const BoardsSidebar: React.FC<BoardsSidebarProps> = ({
                             <img
                               src={board.thumbnail}
                               alt=""
+                              decoding="async"
                               draggable={false}
                               className="w-full h-full object-cover pointer-events-none select-none"
                             />
@@ -613,4 +614,6 @@ export const BoardsSidebar: React.FC<BoardsSidebarProps> = ({
       )}
     </>
   );
-};
+});
+
+BoardsSidebar.displayName = 'BoardsSidebar';

@@ -42,6 +42,7 @@ import {
   DriveProjectFile,
   formatGoogleSignInError,
   getDriveAccessToken,
+  hasDriveSession,
   initDriveAuth,
   listDriveProjects,
   signInWithGoogleDrive,
@@ -56,13 +57,17 @@ import {
   BrushType,
   DEFAULT_BRUSH_SETTINGS,
   StrokeItem,
+  StrokeLayer,
   StrokePoint,
+  StrokeStylePatch,
   StrokeTransform,
 } from './BoardCanvas';
 import {
   eraseStrokesByPath,
   getStrokeMetrics,
   isSelectableStroke,
+  resolveStrokeLayer,
+  resolveStrokeOpacity,
 } from './BoardStrokeObjects';
 import {
   createPlacedImageItem,
@@ -107,6 +112,7 @@ import { BoardsSidebar } from './BoardsSidebar';
 import { ProjectsModal, ProjectSyncStatus } from './ProjectsModal';
 import { OfflineIndicator, PWAInstallButton } from './PwaInstall';
 import {
+  clearProjectAutosaveCache,
   clearProjectWebDirHandle,
   formatShortFolderPath,
   getDesktopAutosaveDir,
@@ -116,6 +122,25 @@ import {
   persistProjectFilesToDisk,
   selectProjectSaveFolder,
 } from './projectFileSystem';
+import {
+  applyLinkGroupToBoard,
+  applyUnlinkGroupToBoard,
+  BoardSelection,
+  cleanupSingletonGroupIds,
+  deleteSelectedItemsFromBoard,
+  EMPTY_BOARD_SELECTION,
+  getSelectionCount,
+  pruneSelectionToBoard,
+  translateSelectedItemsOnBoard,
+} from './boardMultiSelection';
+import {
+  BOARD_CLIPBOARD_MIME,
+  BoardClipboardPayload,
+  createClipboardPayloadFromSelection,
+  DUPLICATE_OFFSET_PX,
+  getBoardClipboardPlainTextFallback,
+  instantiateClonedBoardObjects,
+} from './boardClipboard';
 
 export type { Board, BoardData, ImageItem, Project, StrokeItem, TextItem };
 
@@ -143,7 +168,8 @@ interface BoardHistory {
 const SHEET_GROW_STEP = 800;
 const AUTO_EXPAND_THRESHOLD = 180;
 const MAX_HISTORY_STEPS = 100;
-const AUTOSAVE_DEBOUNCE_MS = 450;
+const AUTOSAVE_DEBOUNCE_MS = 1000;
+const SHEET_GROW_AUTOSAVE_DEBOUNCE_MS = 2600;
 
 const createBootstrapWorkspace = (): WorkspaceState => {
   const initialProject = createProject('Новый проект');
@@ -169,10 +195,11 @@ export default function App() {
   const [brushSettings, setBrushSettings] = useState<BrushSettingsByType>(DEFAULT_BRUSH_SETTINGS);
   const [brushBarCollapsed, setBrushBarCollapsed] = useState(false);
 
-  // Stroke, image & text selection + sheet drag-and-drop state
+  // Stroke, image & text selection + multi-selection + sheet drag-and-drop state
   const [selectedStrokeId, setSelectedStrokeId] = useState<string | null>(null);
   const [selectedImageId, setSelectedImageId] = useState<string | null>(null);
   const [selectedTextId, setSelectedTextId] = useState<string | null>(null);
+  const [multiSelection, setMultiSelection] = useState<BoardSelection>(EMPTY_BOARD_SELECTION);
   const [editingTextId, setEditingTextId] = useState<string | null>(null);
   const [defaultTextStyle, setDefaultTextStyle] = useState<TextStyle>(DEFAULT_TEXT_STYLE);
   const [isDragOverSheet, setIsDragOverSheet] = useState(false);
@@ -193,6 +220,7 @@ export default function App() {
   // Google Drive state
   const [googleUser, setGoogleUser] = useState<DriveAuthUser | null>(null);
   const [hasDriveToken, setHasDriveToken] = useState(false);
+  const [driveTokenNeedsRefresh, setDriveTokenNeedsRefresh] = useState(false);
   const [isSigningInDrive, setIsSigningInDrive] = useState(false);
   const [driveAuthError, setDriveAuthError] = useState<string | null>(null);
   const [isUploadingDrive, setIsUploadingDrive] = useState(false);
@@ -224,7 +252,11 @@ export default function App() {
   const lastSavedProjectsRef = useRef<Map<string, Project>>(new Map());
   const lastSavedActiveIdRef = useRef<string | null>(null);
   const savedFileHandlesRef = useRef<Record<string, SaveFileHandleLike>>({});
-  const pendingDriveActionRef = useRef<'none' | 'sync'>('none');
+  const pendingDriveActionRef = useRef<
+    | { type: 'none' }
+    | { type: 'sync'; mode?: 'create' | 'overwrite' }
+    | { type: 'open'; file: DriveProjectFile }
+  >({ type: 'none' });
   const workspaceRef = useRef<WorkspaceState>(workspace);
   workspaceRef.current = workspace;
   const isHydratedRef = useRef<boolean>(isHydrated);
@@ -237,16 +269,29 @@ export default function App() {
   selectedImageIdRef.current = selectedImageId;
   const selectedTextIdRef = useRef<string | null>(selectedTextId);
   selectedTextIdRef.current = selectedTextId;
+  const multiSelectionRef = useRef<BoardSelection>(multiSelection);
+  multiSelectionRef.current = multiSelection;
   const editingTextIdRef = useRef<string | null>(editingTextId);
   editingTextIdRef.current = editingTextId;
   const activeToolRef = useRef<ActiveTool>(activeTool);
   activeToolRef.current = activeTool;
+  const brushTypeRef = useRef<BrushType>(brushType);
+  brushTypeRef.current = brushType;
+  const editingBoardNameRef = useRef<string>(editingBoardName);
+  editingBoardNameRef.current = editingBoardName;
   const defaultTextStyleRef = useRef<TextStyle>(defaultTextStyle);
   defaultTextStyleRef.current = defaultTextStyle;
   const textDraftRef = useRef<{ textId: string; content: string } | null>(null);
   const pendingNewTextIdRef = useRef<string | null>(null);
+  const strokeStyleSessionRef = useRef<{
+    boardId: string;
+    strokeId: string;
+    sessionKey: string;
+  } | null>(null);
   const flushActiveTextDraftForSaveRef = useRef<() => void>(() => {});
   const finalizeActiveTextRef = useRef<() => void>(() => {});
+  const boardClipboardRef = useRef<BoardClipboardPayload | null>(null);
+  const pendingCopyTokenRef = useRef<string | null>(null);
 
   const activeProject = useMemo(
     () =>
@@ -369,6 +414,7 @@ export default function App() {
   // Hydrate all projects from IndexedDB on startup (with automatic localStorage migration)
   useEffect(() => {
     let cancelled = false;
+    let deferredBackupTimer: number | null = null;
 
     void (async () => {
       const result = await loadWorkspaceFromIndexedDb();
@@ -387,12 +433,16 @@ export default function App() {
       setIsHydrated(true);
 
       if (isDesktopApp) {
-        for (const project of result.workspace.projects) {
-          void persistProjectFilesToDisk(project, {
-            mode: 'autosave',
-            skipProjectFolder: true,
-          });
-        }
+        deferredBackupTimer = window.setTimeout(() => {
+          deferredBackupTimer = null;
+          if (cancelled) return;
+          for (const project of workspaceRef.current.projects) {
+            void persistProjectFilesToDisk(project, {
+              mode: 'autosave',
+              skipProjectFolder: true,
+            });
+          }
+        }, 2500);
       }
 
       if (result.storageUnavailable) {
@@ -405,21 +455,44 @@ export default function App() {
 
     return () => {
       cancelled = true;
+      if (deferredBackupTimer !== null) {
+        window.clearTimeout(deferredBackupTimer);
+      }
     };
   }, [isDesktopApp, showToast]);
 
-  // Debounced autosave to IndexedDB whenever projects or active project change
+  // Debounced autosave to IndexedDB whenever projects or active project meaningfully change
   useEffect(() => {
     if (!isHydrated) return;
+
+    let hasContentChange = lastSavedActiveIdRef.current !== workspace.activeProjectId;
+    let hasAnyDirty = hasContentChange;
+
+    if (!hasContentChange) {
+      for (const project of workspace.projects) {
+        const lastSaved = lastSavedProjectsRef.current.get(project.id);
+        if (lastSaved !== project) {
+          hasAnyDirty = true;
+          if (!lastSaved || lastSaved.updatedAt !== project.updatedAt) {
+            hasContentChange = true;
+            break;
+          }
+        }
+      }
+    }
+
+    if (!hasAnyDirty) return;
 
     if (autosaveTimerRef.current) {
       window.clearTimeout(autosaveTimerRef.current);
     }
 
+    const delayMs = hasContentChange ? AUTOSAVE_DEBOUNCE_MS : SHEET_GROW_AUTOSAVE_DEBOUNCE_MS;
+
     autosaveTimerRef.current = window.setTimeout(() => {
       autosaveTimerRef.current = null;
       void flushDirtyProjectsToIndexedDb(workspaceRef.current);
-    }, AUTOSAVE_DEBOUNCE_MS);
+    }, delayMs);
 
     return () => {
       if (autosaveTimerRef.current) {
@@ -670,11 +743,16 @@ export default function App() {
     [showToast]
   );
 
-  // Initialize Google Drive Firebase auth listener
+  // Initialize Google Drive auth listener and restore persisted session
   useEffect(() => {
-    const unsubscribe = initDriveAuth((user, hasToken) => {
+    const unsubscribe = initDriveAuth((user, hasAuthorizedAccount) => {
       setGoogleUser(user);
-      setHasDriveToken(hasToken);
+      setHasDriveToken(hasAuthorizedAccount);
+      if (!hasAuthorizedAccount) {
+        setDriveTokenNeedsRefresh(false);
+      } else if (getDriveAccessToken()) {
+        setDriveTokenNeedsRefresh(false);
+      }
     });
     return () => unsubscribe();
   }, []);
@@ -713,6 +791,8 @@ export default function App() {
   useEffect(() => {
     setSelectedStrokeId(null);
     setSelectedImageId(null);
+    multiSelectionRef.current = EMPTY_BOARD_SELECTION;
+    setMultiSelection(EMPTY_BOARD_SELECTION);
     finalizeActiveTextRef.current();
   }, [activeBoard.id]);
 
@@ -720,6 +800,13 @@ export default function App() {
     if (activeTool !== 'cursor') {
       setSelectedStrokeId(null);
       setSelectedImageId(null);
+      if (activeTool === 'brush') {
+        multiSelectionRef.current = EMPTY_BOARD_SELECTION;
+        setMultiSelection(EMPTY_BOARD_SELECTION);
+      } else if (getSelectionCount(multiSelectionRef.current) >= 2) {
+        multiSelectionRef.current = EMPTY_BOARD_SELECTION;
+        setMultiSelection(EMPTY_BOARD_SELECTION);
+      }
     }
     if (activeTool === 'brush') {
       finalizeActiveTextRef.current();
@@ -733,18 +820,27 @@ export default function App() {
   const canUndo = Boolean(activeBoardHistory && activeBoardHistory.past.length > 0);
   const canRedo = Boolean(activeBoardHistory && activeBoardHistory.future.length > 0);
 
-  const handleUpdateBrushConfig = useCallback(
-    (patch: Partial<BrushConfig>) => {
-      setBrushSettings((prev) => ({
+  const handleUpdateBrushConfig = useCallback((patch: Partial<BrushConfig>) => {
+    const currentType = brushTypeRef.current;
+    setBrushSettings((prev) => {
+      const current = prev[currentType];
+      const changed = (Object.keys(patch) as Array<keyof BrushConfig>).some(
+        (key) => current[key] !== patch[key]
+      );
+      if (!changed) return prev;
+      return {
         ...prev,
-        [brushType]: {
-          ...prev[brushType],
+        [currentType]: {
+          ...current,
           ...patch,
         },
-      }));
-    },
-    [brushType]
-  );
+      };
+    });
+  }, []);
+
+  const handleToggleBrushBarCollapsed = useCallback(() => {
+    setBrushBarCollapsed((prev) => !prev);
+  }, []);
 
   const applyBoardSnapshotSync = useCallback(
     (
@@ -832,6 +928,7 @@ export default function App() {
           future: [],
         },
       };
+      strokeStyleSessionRef.current = null;
       boardHistoriesRef.current = nextHistories;
       setBoardHistories(nextHistories);
       applyBoardSnapshotSync(project.id, board.id, nextSnapshot, result.minSheetHeight);
@@ -862,6 +959,11 @@ export default function App() {
     [commitBoardMutation, getActiveIds]
   );
 
+  const setMultiSelectionSync = useCallback((next: BoardSelection) => {
+    multiSelectionRef.current = next;
+    setMultiSelection(next);
+  }, []);
+
   const handleEraseStrokes = useCallback(
     (eraserPoints: StrokePoint[], eraserWidth: number) => {
       const { project, board } = getActiveIds();
@@ -869,19 +971,29 @@ export default function App() {
       const mutated = commitBoardMutation(project.id, board.id, (b) => {
         const result = eraseStrokesByPath(b.data.strokes, eraserPoints, eraserWidth);
         if (!result.changed) return null;
-        nextStrokeList = result.strokes;
-        return { strokes: result.strokes };
+        const cleaned = cleanupSingletonGroupIds(result.strokes, b.data.images, b.data.texts);
+        nextStrokeList = cleaned.strokes;
+        return cleaned;
       });
-      if (
-        mutated &&
-        nextStrokeList &&
-        selectedStrokeIdRef.current &&
-        !(nextStrokeList as StrokeItem[]).some((s) => s.id === selectedStrokeIdRef.current)
-      ) {
-        setSelectedStrokeId(null);
+      if (mutated && nextStrokeList) {
+        if (
+          selectedStrokeIdRef.current &&
+          !(nextStrokeList as StrokeItem[]).some((s) => s.id === selectedStrokeIdRef.current)
+        ) {
+          setSelectedStrokeId(null);
+        }
+        const latestBoard = getActiveIds().board;
+        setMultiSelectionSync(
+          pruneSelectionToBoard(
+            multiSelectionRef.current,
+            latestBoard.data.strokes,
+            latestBoard.data.images,
+            latestBoard.data.texts
+          )
+        );
       }
     },
-    [commitBoardMutation, getActiveIds]
+    [commitBoardMutation, getActiveIds, setMultiSelectionSync]
   );
 
   const handleCommitStrokeTransform = useCallback(
@@ -923,15 +1035,94 @@ export default function App() {
       const { project, board } = getActiveIds();
       const deleted = commitBoardMutation(project.id, board.id, (b) => {
         if (!b.data.strokes.some((s) => s.id === strokeId)) return null;
-        return {
-          strokes: b.data.strokes.filter((s) => s.id !== strokeId),
-        };
+        const nextStrokes = b.data.strokes.filter((s) => s.id !== strokeId);
+        return cleanupSingletonGroupIds(nextStrokes, b.data.images, b.data.texts);
       });
-      if (deleted && selectedStrokeIdRef.current === strokeId) {
-        setSelectedStrokeId(null);
+      if (deleted) {
+        if (selectedStrokeIdRef.current === strokeId) {
+          setSelectedStrokeId(null);
+        }
+        if (multiSelectionRef.current.strokeIds.includes(strokeId)) {
+          setMultiSelectionSync({
+            ...multiSelectionRef.current,
+            strokeIds: multiSelectionRef.current.strokeIds.filter((id) => id !== strokeId),
+          });
+        }
       }
     },
-    [commitBoardMutation, getActiveIds]
+    [commitBoardMutation, getActiveIds, setMultiSelectionSync]
+  );
+
+  const handleUpdateStrokeStyle = useCallback(
+    (strokeId: string, patch: StrokeStylePatch, sessionKey?: string) => {
+      const { project, board } = getActiveIds();
+      const existing = board.data.strokes.find((s) => s.id === strokeId);
+      if (!existing || !isSelectableStroke(existing)) return;
+
+      const currentOpacity = resolveStrokeOpacity(existing);
+      const currentLayer = resolveStrokeLayer(existing);
+
+      const nextColor =
+        typeof patch.color === 'string' && patch.color.trim()
+          ? patch.color.trim()
+          : existing.color;
+      const nextOpacity =
+        typeof patch.opacity === 'number' && Number.isFinite(patch.opacity)
+          ? Math.min(1, Math.max(0.05, Math.round(patch.opacity * 100) / 100))
+          : currentOpacity;
+      const nextLayer: StrokeLayer = patch.layer ?? currentLayer;
+
+      if (
+        nextColor === existing.color &&
+        Math.abs(nextOpacity - currentOpacity) < 1e-4 &&
+        nextLayer === currentLayer
+      ) {
+        return;
+      }
+
+      const activeSession = strokeStyleSessionRef.current;
+      const isContinuingSession =
+        Boolean(sessionKey) &&
+        activeSession !== null &&
+        activeSession.boardId === board.id &&
+        activeSession.strokeId === strokeId &&
+        activeSession.sessionKey === sessionKey;
+
+      if (isContinuingSession) {
+        const nextStrokes = board.data.strokes.map((s) =>
+          s.id === strokeId
+            ? { ...s, color: nextColor, opacity: nextOpacity, layer: nextLayer }
+            : s
+        );
+        applyBoardSnapshotSync(project.id, board.id, {
+          strokes: nextStrokes,
+          images: board.data.images,
+          texts: board.data.texts,
+        });
+        return;
+      }
+
+      const mutated = commitBoardMutation(project.id, board.id, (b) => {
+        const target = b.data.strokes.find((s) => s.id === strokeId);
+        if (!target || !isSelectableStroke(target)) return null;
+        return {
+          strokes: b.data.strokes.map((s) =>
+            s.id === strokeId
+              ? { ...s, color: nextColor, opacity: nextOpacity, layer: nextLayer }
+              : s
+          ),
+        };
+      });
+
+      if (mutated && sessionKey) {
+        strokeStyleSessionRef.current = {
+          boardId: board.id,
+          strokeId,
+          sessionKey,
+        };
+      }
+    },
+    [applyBoardSnapshotSync, commitBoardMutation, getActiveIds]
   );
 
   const handleMoveStrokeLayer = useCallback(
@@ -940,12 +1131,16 @@ export default function App() {
       commitBoardMutation(project.id, board.id, (b) => {
         const idx = b.data.strokes.findIndex((s) => s.id === strokeId);
         if (idx < 0) return null;
+        const current = b.data.strokes[idx];
+        if (!isSelectableStroke(current)) return null;
+        const activeLayer = resolveStrokeLayer(current);
         const step = direction === 'forward' ? 1 : -1;
         let targetIdx = idx + step;
         while (
           targetIdx >= 0 &&
           targetIdx < b.data.strokes.length &&
-          !isSelectableStroke(b.data.strokes[targetIdx])
+          (!isSelectableStroke(b.data.strokes[targetIdx]) ||
+            resolveStrokeLayer(b.data.strokes[targetIdx]) !== activeLayer)
         ) {
           targetIdx += step;
         }
@@ -997,15 +1192,22 @@ export default function App() {
       const { project, board } = getActiveIds();
       const deleted = commitBoardMutation(project.id, board.id, (b) => {
         if (!b.data.images.some((img) => img.id === imageId)) return null;
-        return {
-          images: b.data.images.filter((img) => img.id !== imageId),
-        };
+        const nextImages = b.data.images.filter((img) => img.id !== imageId);
+        return cleanupSingletonGroupIds(b.data.strokes, nextImages, b.data.texts);
       });
-      if (deleted && selectedImageIdRef.current === imageId) {
-        setSelectedImageId(null);
+      if (deleted) {
+        if (selectedImageIdRef.current === imageId) {
+          setSelectedImageId(null);
+        }
+        if (multiSelectionRef.current.imageIds.includes(imageId)) {
+          setMultiSelectionSync({
+            ...multiSelectionRef.current,
+            imageIds: multiSelectionRef.current.imageIds.filter((id) => id !== imageId),
+          });
+        }
       }
     },
-    [commitBoardMutation, getActiveIds]
+    [commitBoardMutation, getActiveIds, setMultiSelectionSync]
   );
 
   const handleMoveImageLayer = useCallback(
@@ -1115,9 +1317,8 @@ export default function App() {
         } else if (isEmpty && options.pruneIfEmpty) {
           commitBoardMutation(project.id, board.id, (b) => {
             if (!b.data.texts.some((t) => t.id === textId)) return null;
-            return {
-              texts: b.data.texts.filter((t) => t.id !== textId),
-            };
+            const nextTexts = b.data.texts.filter((t) => t.id !== textId);
+            return cleanupSingletonGroupIds(b.data.strokes, b.data.images, nextTexts);
           });
           if (options.deselectIfPruned && selectedTextIdRef.current === textId) {
             setSelectedTextIdSync(null);
@@ -1216,15 +1417,30 @@ export default function App() {
         setEditingTextIdSync(null);
       }
       if (textId !== null) {
+        selectedStrokeIdRef.current = null;
         setSelectedStrokeId(null);
+        selectedImageIdRef.current = null;
         setSelectedImageId(null);
+        setMultiSelectionSync({ strokeIds: [], imageIds: [], textIds: [textId] });
         const owner = findBoardOwningText(textId);
         if (owner) {
           setDefaultTextStyle(extractTextStyle(owner.text));
         }
+      } else if (
+        !selectedStrokeIdRef.current &&
+        !selectedImageIdRef.current &&
+        getSelectionCount(multiSelectionRef.current) <= 1
+      ) {
+        setMultiSelectionSync(EMPTY_BOARD_SELECTION);
       }
     },
-    [finalizeTextById, findBoardOwningText, setEditingTextIdSync, setSelectedTextIdSync]
+    [
+      finalizeTextById,
+      findBoardOwningText,
+      setEditingTextIdSync,
+      setMultiSelectionSync,
+      setSelectedTextIdSync,
+    ]
   );
 
   const handleStartEditText = useCallback(
@@ -1244,41 +1460,393 @@ export default function App() {
           return;
         }
         textDraftRef.current = { textId, content: owner.text.content };
+        selectedStrokeIdRef.current = null;
         setSelectedStrokeId(null);
+        selectedImageIdRef.current = null;
         setSelectedImageId(null);
         setSelectedTextIdSync(textId);
+        setMultiSelectionSync({ strokeIds: [], imageIds: [], textIds: [textId] });
         setDefaultTextStyle(extractTextStyle(owner.text));
       }
       setEditingTextIdSync(textId);
     },
-    [finalizeTextById, findBoardOwningText, setEditingTextIdSync, setSelectedTextIdSync]
+    [
+      finalizeTextById,
+      findBoardOwningText,
+      setEditingTextIdSync,
+      setMultiSelectionSync,
+      setSelectedTextIdSync,
+    ]
   );
 
   const handleSelectImage = useCallback(
     (imageId: string | null) => {
       if (imageId !== null) {
+        selectedStrokeIdRef.current = null;
         setSelectedStrokeId(null);
         if (selectedTextIdRef.current !== null || editingTextIdRef.current !== null) {
           handleSelectText(null);
         }
+        selectedImageIdRef.current = imageId;
+        setSelectedImageId(imageId);
+        setMultiSelectionSync({ strokeIds: [], imageIds: [imageId], textIds: [] });
+      } else {
+        selectedImageIdRef.current = null;
+        setSelectedImageId(null);
+        if (
+          !selectedStrokeIdRef.current &&
+          !selectedTextIdRef.current &&
+          getSelectionCount(multiSelectionRef.current) <= 1
+        ) {
+          setMultiSelectionSync(EMPTY_BOARD_SELECTION);
+        }
       }
-      setSelectedImageId(imageId);
     },
-    [handleSelectText]
+    [handleSelectText, setMultiSelectionSync]
   );
 
   const handleSelectStroke = useCallback(
     (strokeId: string | null) => {
       if (strokeId !== null) {
+        selectedImageIdRef.current = null;
         setSelectedImageId(null);
         if (selectedTextIdRef.current !== null || editingTextIdRef.current !== null) {
           handleSelectText(null);
         }
+        selectedStrokeIdRef.current = strokeId;
+        setSelectedStrokeId(strokeId);
+        setMultiSelectionSync({ strokeIds: [strokeId], imageIds: [], textIds: [] });
+      } else {
+        selectedStrokeIdRef.current = null;
+        setSelectedStrokeId(null);
+        if (
+          !selectedImageIdRef.current &&
+          !selectedTextIdRef.current &&
+          getSelectionCount(multiSelectionRef.current) <= 1
+        ) {
+          setMultiSelectionSync(EMPTY_BOARD_SELECTION);
+        }
       }
-      setSelectedStrokeId(strokeId);
     },
-    [handleSelectText]
+    [handleSelectText, setMultiSelectionSync]
   );
+
+  const handleSetMultiSelection = useCallback(
+    (rawNext: BoardSelection) => {
+      const isSoleActiveText =
+        rawNext.strokeIds.length === 0 &&
+        rawNext.imageIds.length === 0 &&
+        rawNext.textIds.length === 1 &&
+        (rawNext.textIds[0] === editingTextIdRef.current ||
+          rawNext.textIds[0] === selectedTextIdRef.current);
+
+      if (
+        !isSoleActiveText &&
+        (editingTextIdRef.current !== null ||
+          selectedTextIdRef.current !== null ||
+          pendingNewTextIdRef.current !== null)
+      ) {
+        finalizeActiveText();
+      }
+
+      const { board } = getActiveIds();
+      const next = pruneSelectionToBoard(
+        rawNext,
+        board.data.strokes,
+        board.data.images,
+        board.data.texts
+      );
+      const count = getSelectionCount(next);
+
+      if (count === 0) {
+        selectedStrokeIdRef.current = null;
+        setSelectedStrokeId(null);
+        selectedImageIdRef.current = null;
+        setSelectedImageId(null);
+        setSelectedTextIdSync(null);
+        setEditingTextIdSync(null);
+        setMultiSelectionSync(EMPTY_BOARD_SELECTION);
+        return;
+      }
+
+      if (count === 1) {
+        if (next.strokeIds.length === 1) {
+          handleSelectStroke(next.strokeIds[0]);
+        } else if (next.imageIds.length === 1) {
+          handleSelectImage(next.imageIds[0]);
+        } else if (next.textIds.length === 1) {
+          handleSelectText(next.textIds[0]);
+        }
+        return;
+      }
+
+      selectedStrokeIdRef.current = null;
+      setSelectedStrokeId(null);
+      selectedImageIdRef.current = null;
+      setSelectedImageId(null);
+      setSelectedTextIdSync(null);
+      setEditingTextIdSync(null);
+      setMultiSelectionSync(next);
+    },
+    [
+      finalizeActiveText,
+      getActiveIds,
+      handleSelectImage,
+      handleSelectStroke,
+      handleSelectText,
+      setEditingTextIdSync,
+      setMultiSelectionSync,
+      setSelectedTextIdSync,
+    ]
+  );
+
+  const handleCommitGroupMove = useCallback(
+    (targetSelection: BoardSelection, dx: number, dy: number) => {
+      const { project, board } = getActiveIds();
+      commitBoardMutation(project.id, board.id, (b) =>
+        translateSelectedItemsOnBoard(
+          targetSelection,
+          dx,
+          dy,
+          b.data.strokes,
+          b.data.images,
+          b.data.texts
+        )
+      );
+    },
+    [commitBoardMutation, getActiveIds]
+  );
+
+  const handleGroupSelected = useCallback(() => {
+    const currentSel = multiSelectionRef.current;
+    if (getSelectionCount(currentSel) < 2) return;
+    const { project, board } = getActiveIds();
+    const newGroupId = createId('grp');
+    commitBoardMutation(project.id, board.id, (b) =>
+      applyLinkGroupToBoard(
+        currentSel,
+        newGroupId,
+        b.data.strokes,
+        b.data.images,
+        b.data.texts
+      )
+    );
+  }, [commitBoardMutation, getActiveIds]);
+
+  const handleUngroupSelected = useCallback(() => {
+    const currentSel = multiSelectionRef.current;
+    if (getSelectionCount(currentSel) < 2) return;
+    const { project, board } = getActiveIds();
+    commitBoardMutation(project.id, board.id, (b) =>
+      applyUnlinkGroupToBoard(currentSel, b.data.strokes, b.data.images, b.data.texts)
+    );
+  }, [commitBoardMutation, getActiveIds]);
+
+  const handleDeleteSelected = useCallback(() => {
+    const currentSel = multiSelectionRef.current;
+    if (getSelectionCount(currentSel) === 0) return;
+
+    if (editingTextIdRef.current || pendingNewTextIdRef.current) {
+      finalizeActiveText();
+    }
+
+    const { project, board } = getActiveIds();
+    const deleted = commitBoardMutation(project.id, board.id, (b) =>
+      deleteSelectedItemsFromBoard(
+        currentSel,
+        b.data.strokes,
+        b.data.images,
+        b.data.texts
+      )
+    );
+    if (deleted) {
+      selectedStrokeIdRef.current = null;
+      setSelectedStrokeId(null);
+      selectedImageIdRef.current = null;
+      setSelectedImageId(null);
+      setSelectedTextIdSync(null);
+      setEditingTextIdSync(null);
+      setMultiSelectionSync(EMPTY_BOARD_SELECTION);
+    }
+  }, [
+    commitBoardMutation,
+    finalizeActiveText,
+    getActiveIds,
+    setEditingTextIdSync,
+    setMultiSelectionSync,
+    setSelectedTextIdSync,
+  ]);
+
+  const getActiveSheetWidth = useCallback((): number => {
+    const scroller = scrollContainerRef.current;
+    const surface = scroller?.querySelector<HTMLElement>('[data-board-surface="true"]');
+    return surface?.clientWidth || scroller?.clientWidth || 1000;
+  }, []);
+
+  const getEffectiveBoardSelection = useCallback((): BoardSelection => {
+    const multi = multiSelectionRef.current;
+    if (getSelectionCount(multi) > 0) return multi;
+    if (selectedStrokeIdRef.current) {
+      return { strokeIds: [selectedStrokeIdRef.current], imageIds: [], textIds: [] };
+    }
+    if (selectedImageIdRef.current) {
+      return { strokeIds: [], imageIds: [selectedImageIdRef.current], textIds: [] };
+    }
+    if (selectedTextIdRef.current) {
+      return { strokeIds: [], imageIds: [], textIds: [selectedTextIdRef.current] };
+    }
+    return EMPTY_BOARD_SELECTION;
+  }, []);
+
+  const duplicateSelectionOnActiveBoard = useCallback(
+    (targetSelection: BoardSelection): boolean => {
+      const { project, board } = getActiveIds();
+      const pruned = pruneSelectionToBoard(
+        targetSelection,
+        board.data.strokes,
+        board.data.images,
+        board.data.texts
+      );
+      const snapshot = createClipboardPayloadFromSelection({
+        selection: pruned,
+        strokes: board.data.strokes,
+        images: board.data.images,
+        texts: board.data.texts,
+        sourceBoardId: board.id,
+      });
+      if (!snapshot) return false;
+
+      const cloned = instantiateClonedBoardObjects(snapshot, {
+        offsetX: DUPLICATE_OFFSET_PX,
+        offsetY: DUPLICATE_OFFSET_PX,
+        sheetWidth: getActiveSheetWidth(),
+      });
+      if (!cloned) return false;
+
+      const mutated = commitBoardMutation(project.id, board.id, (b) => ({
+        strokes:
+          cloned.strokes.length > 0 ? [...b.data.strokes, ...cloned.strokes] : b.data.strokes,
+        images:
+          cloned.images.length > 0 ? [...b.data.images, ...cloned.images] : b.data.images,
+        texts: cloned.texts.length > 0 ? [...b.data.texts, ...cloned.texts] : b.data.texts,
+        minSheetHeight: cloned.minSheetHeight,
+      }));
+
+      if (mutated) {
+        handleSetMultiSelection(cloned.selection);
+      }
+      return mutated;
+    },
+    [commitBoardMutation, getActiveIds, getActiveSheetWidth, handleSetMultiSelection]
+  );
+
+  const handleDuplicateStroke = useCallback(
+    (strokeId: string) => {
+      duplicateSelectionOnActiveBoard({ strokeIds: [strokeId], imageIds: [], textIds: [] });
+    },
+    [duplicateSelectionOnActiveBoard]
+  );
+
+  const handleDuplicateImage = useCallback(
+    (imageId: string) => {
+      duplicateSelectionOnActiveBoard({ strokeIds: [], imageIds: [imageId], textIds: [] });
+    },
+    [duplicateSelectionOnActiveBoard]
+  );
+
+  const handleDuplicateText = useCallback(
+    (textId: string) => {
+      const owner = findBoardOwningText(textId);
+      if (!owner) return;
+
+      const isEditingThis = editingTextIdRef.current === textId;
+      const isPendingThis = pendingNewTextIdRef.current === textId;
+      const draftForThis =
+        textDraftRef.current?.textId === textId ? textDraftRef.current.content : null;
+
+      if (isEditingThis || isPendingThis || draftForThis !== null) {
+        const effectiveContent = draftForThis ?? owner.text.content;
+        if (isPendingThis && effectiveContent.trim().length === 0) {
+          pendingNewTextIdRef.current = null;
+        }
+        commitTextContent(textId, effectiveContent, {
+          exitEditing: true,
+          pruneIfEmpty: false,
+        });
+      }
+
+      duplicateSelectionOnActiveBoard({ strokeIds: [], imageIds: [], textIds: [textId] });
+    },
+    [commitTextContent, duplicateSelectionOnActiveBoard, findBoardOwningText]
+  );
+
+  const handleDuplicateSelected = useCallback(() => {
+    const sel = getEffectiveBoardSelection();
+    if (getSelectionCount(sel) === 0) return;
+    if (editingTextIdRef.current || pendingNewTextIdRef.current) {
+      finalizeActiveText();
+    }
+    duplicateSelectionOnActiveBoard(sel);
+  }, [duplicateSelectionOnActiveBoard, finalizeActiveText, getEffectiveBoardSelection]);
+
+  const handleCopySelectedObjects = useCallback((): BoardClipboardPayload | null => {
+    if (activeToolRef.current !== 'cursor') return null;
+    if (editingTextIdRef.current !== null) return null;
+
+    const { board } = getActiveIds();
+    const sel = pruneSelectionToBoard(
+      getEffectiveBoardSelection(),
+      board.data.strokes,
+      board.data.images,
+      board.data.texts
+    );
+    const payload = createClipboardPayloadFromSelection({
+      selection: sel,
+      strokes: board.data.strokes,
+      images: board.data.images,
+      texts: board.data.texts,
+      sourceBoardId: board.id,
+    });
+    if (!payload) return null;
+
+    boardClipboardRef.current = payload;
+    return payload;
+  }, [getActiveIds, getEffectiveBoardSelection]);
+
+  const handlePasteBoardClipboard = useCallback((): boolean => {
+    if (activeToolRef.current !== 'cursor') return false;
+    if (editingTextIdRef.current !== null) return false;
+
+    const payload = boardClipboardRef.current;
+    if (!payload) return false;
+
+    const { project, board } = getActiveIds();
+    const nextStep =
+      payload.lastPasteBoardId === board.id ? payload.pasteCountOnBoard + 1 : 1;
+
+    const cloned = instantiateClonedBoardObjects(payload, {
+      offsetX: DUPLICATE_OFFSET_PX * nextStep,
+      offsetY: DUPLICATE_OFFSET_PX * nextStep,
+      sheetWidth: getActiveSheetWidth(),
+    });
+    if (!cloned) return false;
+
+    const mutated = commitBoardMutation(project.id, board.id, (b) => ({
+      strokes:
+        cloned.strokes.length > 0 ? [...b.data.strokes, ...cloned.strokes] : b.data.strokes,
+      images:
+        cloned.images.length > 0 ? [...b.data.images, ...cloned.images] : b.data.images,
+      texts: cloned.texts.length > 0 ? [...b.data.texts, ...cloned.texts] : b.data.texts,
+      minSheetHeight: cloned.minSheetHeight,
+    }));
+
+    if (mutated) {
+      payload.lastPasteBoardId = board.id;
+      payload.pasteCountOnBoard = nextStep;
+      handleSetMultiSelection(cloned.selection);
+    }
+    return mutated;
+  }, [commitBoardMutation, getActiveIds, getActiveSheetWidth, handleSetMultiSelection]);
 
   const handleCreateTextAtPoint = useCallback(
     (point: { x: number; y: number }, sheetWidth: number) => {
@@ -1304,16 +1872,20 @@ export default function App() {
       );
       pendingNewTextIdRef.current = newItem.id;
       textDraftRef.current = { textId: newItem.id, content: '' };
+      selectedStrokeIdRef.current = null;
       setSelectedStrokeId(null);
+      selectedImageIdRef.current = null;
       setSelectedImageId(null);
       setSelectedTextIdSync(newItem.id);
       setEditingTextIdSync(newItem.id);
+      setMultiSelectionSync({ strokeIds: [], imageIds: [], textIds: [newItem.id] });
     },
     [
       applyBoardSnapshotSync,
       finalizeTextById,
       getActiveIds,
       setEditingTextIdSync,
+      setMultiSelectionSync,
       setSelectedTextIdSync,
     ]
   );
@@ -1471,18 +2043,29 @@ export default function App() {
         });
         if (selectedTextIdRef.current === textId) setSelectedTextIdSync(null);
         if (editingTextIdRef.current === textId) setEditingTextIdSync(null);
+        if (multiSelectionRef.current.textIds.includes(textId)) {
+          setMultiSelectionSync({
+            ...multiSelectionRef.current,
+            textIds: multiSelectionRef.current.textIds.filter((id) => id !== textId),
+          });
+        }
         return;
       }
 
       const deleted = commitBoardMutation(owner.project.id, owner.board.id, (b) => {
         if (!b.data.texts.some((t) => t.id === textId)) return null;
-        return {
-          texts: b.data.texts.filter((t) => t.id !== textId),
-        };
+        const nextTexts = b.data.texts.filter((t) => t.id !== textId);
+        return cleanupSingletonGroupIds(b.data.strokes, b.data.images, nextTexts);
       });
       if (deleted) {
         if (selectedTextIdRef.current === textId) setSelectedTextIdSync(null);
         if (editingTextIdRef.current === textId) setEditingTextIdSync(null);
+        if (multiSelectionRef.current.textIds.includes(textId)) {
+          setMultiSelectionSync({
+            ...multiSelectionRef.current,
+            textIds: multiSelectionRef.current.textIds.filter((id) => id !== textId),
+          });
+        }
       }
     },
     [
@@ -1490,6 +2073,7 @@ export default function App() {
       commitBoardMutation,
       findBoardOwningText,
       setEditingTextIdSync,
+      setMultiSelectionSync,
       setSelectedTextIdSync,
     ]
   );
@@ -1563,12 +2147,36 @@ export default function App() {
           minSheetHeight: requiredHeight,
         }));
 
-        // Select the newly inserted image if the user is still on that board
+        // Select the newly inserted image(s) if the user is still on that board
         const currentActive = getActiveIds();
         if (currentActive.project.id === targetProjectId && currentActive.board.id === targetBoardId) {
           setActiveTool('cursor');
-          setSelectedStrokeId(null);
-          setSelectedImageId(loaded[loaded.length - 1].id);
+          if (loaded.length >= 2) {
+            selectedStrokeIdRef.current = null;
+            setSelectedStrokeId(null);
+            selectedImageIdRef.current = null;
+            setSelectedImageId(null);
+            setSelectedTextIdSync(null);
+            setEditingTextIdSync(null);
+            setMultiSelectionSync({
+              strokeIds: [],
+              imageIds: loaded.map((img) => img.id),
+              textIds: [],
+            });
+          } else {
+            const singleId = loaded[loaded.length - 1].id;
+            selectedStrokeIdRef.current = null;
+            setSelectedStrokeId(null);
+            setSelectedTextIdSync(null);
+            setEditingTextIdSync(null);
+            selectedImageIdRef.current = singleId;
+            setSelectedImageId(singleId);
+            setMultiSelectionSync({
+              strokeIds: [],
+              imageIds: [singleId],
+              textIds: [],
+            });
+          }
         }
       }
 
@@ -1581,7 +2189,14 @@ export default function App() {
         );
       }
     },
-    [commitBoardMutation, getActiveIds, showToast]
+    [
+      commitBoardMutation,
+      getActiveIds,
+      setEditingTextIdSync,
+      setMultiSelectionSync,
+      setSelectedTextIdSync,
+      showToast,
+    ]
   );
 
   const handleImageFileInputChange = (event: React.ChangeEvent<HTMLInputElement>) => {
@@ -1616,38 +2231,63 @@ export default function App() {
         future: [currentSnapshot, ...entry.future].slice(0, MAX_HISTORY_STEPS),
       },
     };
+    strokeStyleSessionRef.current = null;
     boardHistoriesRef.current = nextHistories;
     setBoardHistories(nextHistories);
     textDraftRef.current = null;
     pendingNewTextIdRef.current = null;
     applyBoardSnapshotSync(project.id, board.id, previousSnapshot);
 
-    if (
-      selectedStrokeIdRef.current &&
-      !previousSnapshot.strokes.some((s) => s.id === selectedStrokeIdRef.current)
-    ) {
-      setSelectedStrokeId(null);
-    }
-    if (
-      selectedImageIdRef.current &&
-      !previousSnapshot.images.some((img) => img.id === selectedImageIdRef.current)
-    ) {
-      setSelectedImageId(null);
-    }
-    setEditingTextIdSync(null);
-    if (selectedTextIdRef.current) {
-      const restored = previousSnapshot.texts.find((t) => t.id === selectedTextIdRef.current);
-      if (!restored) {
+    const syncSelectionAfterSnapshot = (snapshot: BoardSnapshot) => {
+      setEditingTextIdSync(null);
+      const pruned = pruneSelectionToBoard(
+        multiSelectionRef.current,
+        snapshot.strokes,
+        snapshot.images,
+        snapshot.texts
+      );
+      setMultiSelectionSync(pruned);
+      const count = getSelectionCount(pruned);
+
+      if (count >= 2) {
+        selectedStrokeIdRef.current = null;
+        setSelectedStrokeId(null);
+        selectedImageIdRef.current = null;
+        setSelectedImageId(null);
         setSelectedTextIdSync(null);
-      } else {
-        setDefaultTextStyle(extractTextStyle(restored));
+        return;
       }
-    }
+
+      if (count === 1) {
+        const stkId = pruned.strokeIds[0] ?? null;
+        const imgId = pruned.imageIds[0] ?? null;
+        const txtId = pruned.textIds[0] ?? null;
+        selectedStrokeIdRef.current = stkId;
+        setSelectedStrokeId(stkId);
+        selectedImageIdRef.current = imgId;
+        setSelectedImageId(imgId);
+        setSelectedTextIdSync(txtId);
+        if (txtId) {
+          const restored = snapshot.texts.find((t) => t.id === txtId);
+          if (restored) setDefaultTextStyle(extractTextStyle(restored));
+        }
+        return;
+      }
+
+      selectedStrokeIdRef.current = null;
+      setSelectedStrokeId(null);
+      selectedImageIdRef.current = null;
+      setSelectedImageId(null);
+      setSelectedTextIdSync(null);
+    };
+
+    syncSelectionAfterSnapshot(previousSnapshot);
   }, [
     applyBoardSnapshotSync,
     finalizeTextById,
     getActiveIds,
     setEditingTextIdSync,
+    setMultiSelectionSync,
     setSelectedTextIdSync,
   ]);
 
@@ -1675,42 +2315,59 @@ export default function App() {
         future: entry.future.slice(1),
       },
     };
+    strokeStyleSessionRef.current = null;
     boardHistoriesRef.current = nextHistories;
     setBoardHistories(nextHistories);
     textDraftRef.current = null;
     pendingNewTextIdRef.current = null;
     applyBoardSnapshotSync(project.id, board.id, nextSnapshot);
 
-    if (
-      selectedStrokeIdRef.current &&
-      !nextSnapshot.strokes.some((s) => s.id === selectedStrokeIdRef.current)
-    ) {
-      setSelectedStrokeId(null);
-    }
-    if (
-      selectedImageIdRef.current &&
-      !nextSnapshot.images.some((img) => img.id === selectedImageIdRef.current)
-    ) {
-      setSelectedImageId(null);
-    }
     setEditingTextIdSync(null);
-    if (selectedTextIdRef.current) {
-      const restored = nextSnapshot.texts.find((t) => t.id === selectedTextIdRef.current);
-      if (!restored) {
-        setSelectedTextIdSync(null);
-      } else {
-        setDefaultTextStyle(extractTextStyle(restored));
+    const pruned = pruneSelectionToBoard(
+      multiSelectionRef.current,
+      nextSnapshot.strokes,
+      nextSnapshot.images,
+      nextSnapshot.texts
+    );
+    setMultiSelectionSync(pruned);
+    const count = getSelectionCount(pruned);
+
+    if (count >= 2) {
+      selectedStrokeIdRef.current = null;
+      setSelectedStrokeId(null);
+      selectedImageIdRef.current = null;
+      setSelectedImageId(null);
+      setSelectedTextIdSync(null);
+    } else if (count === 1) {
+      const stkId = pruned.strokeIds[0] ?? null;
+      const imgId = pruned.imageIds[0] ?? null;
+      const txtId = pruned.textIds[0] ?? null;
+      selectedStrokeIdRef.current = stkId;
+      setSelectedStrokeId(stkId);
+      selectedImageIdRef.current = imgId;
+      setSelectedImageId(imgId);
+      setSelectedTextIdSync(txtId);
+      if (txtId) {
+        const restored = nextSnapshot.texts.find((t) => t.id === txtId);
+        if (restored) setDefaultTextStyle(extractTextStyle(restored));
       }
+    } else {
+      selectedStrokeIdRef.current = null;
+      setSelectedStrokeId(null);
+      selectedImageIdRef.current = null;
+      setSelectedImageId(null);
+      setSelectedTextIdSync(null);
     }
   }, [
     applyBoardSnapshotSync,
     finalizeTextById,
     getActiveIds,
     setEditingTextIdSync,
+    setMultiSelectionSync,
     setSelectedTextIdSync,
   ]);
 
-  // Keyboard shortcuts: Ctrl+Z (Undo), Ctrl+Y / Ctrl+Shift+Z (Redo), Delete/Backspace, Enter, Escape
+  // Keyboard & clipboard shortcuts: Ctrl+Z/Y, Ctrl+C/V, Ctrl+G, Delete/Backspace, Enter, Escape
   useEffect(() => {
     const nonTextInputTypes = new Set([
       'range',
@@ -1738,6 +2395,18 @@ export default function App() {
       return false;
     };
 
+    const isModalOpen = () =>
+      driveModalMode !== 'none' ||
+      driveConflict !== null ||
+      projectToDelete !== null ||
+      projectsModalOpen ||
+      Boolean(document.querySelector('[role="dialog"][aria-modal="true"]'));
+
+    const hasNonEmptyDomTextSelection = () => {
+      const sel = window.getSelection();
+      return Boolean(sel && !sel.isCollapsed && sel.toString().length > 0);
+    };
+
     const handleKeyDown = (event: KeyboardEvent) => {
       if ((event.ctrlKey || event.metaKey) && !event.altKey) {
         const keyLower = event.key.toLowerCase();
@@ -1748,23 +2417,21 @@ export default function App() {
         }
       }
 
-      if (
-        driveModalMode !== 'none' ||
-        driveConflict !== null ||
-        projectToDelete !== null ||
-        projectsModalOpen
-      ) {
-        return;
-      }
+      if (isModalOpen()) return;
       if (isEditableTarget(event.target)) return;
 
       if (event.key === 'Escape') {
+        if (getSelectionCount(multiSelectionRef.current) >= 2) {
+          event.preventDefault();
+          handleSetMultiSelection(EMPTY_BOARD_SELECTION);
+          return;
+        }
         if (selectedStrokeIdRef.current) {
-          setSelectedStrokeId(null);
+          handleSelectStroke(null);
           return;
         }
         if (selectedImageIdRef.current) {
-          setSelectedImageId(null);
+          handleSelectImage(null);
           return;
         }
         if (selectedTextIdRef.current) {
@@ -1793,6 +2460,14 @@ export default function App() {
         !event.metaKey &&
         !event.altKey
       ) {
+        if (
+          activeToolRef.current === 'cursor' &&
+          getSelectionCount(multiSelectionRef.current) >= 2
+        ) {
+          event.preventDefault();
+          handleDeleteSelected();
+          return;
+        }
         if (activeToolRef.current === 'cursor' && selectedStrokeIdRef.current) {
           event.preventDefault();
           handleDeleteStroke(selectedStrokeIdRef.current);
@@ -1835,6 +2510,59 @@ export default function App() {
 
       const code = event.code;
       const key = event.key.toLowerCase();
+
+      const isC = code === 'KeyC' || key === 'c';
+      if (
+        isC &&
+        !event.shiftKey &&
+        activeToolRef.current === 'cursor' &&
+        editingTextIdRef.current === null &&
+        !hasNonEmptyDomTextSelection()
+      ) {
+        const payload = handleCopySelectedObjects();
+        if (payload) {
+          pendingCopyTokenRef.current = payload.token;
+          // Let the browser dispatch the native 'copy' event so event.clipboardData replaces any
+          // older OS clipboard image with our marker. Fall back to Clipboard API if 'copy' does not fire.
+          window.setTimeout(() => {
+            if (pendingCopyTokenRef.current === payload.token) {
+              pendingCopyTokenRef.current = null;
+            }
+            if (
+              boardClipboardRef.current === payload &&
+              !payload.clipboardSynced &&
+              typeof navigator !== 'undefined' &&
+              navigator.clipboard?.writeText
+            ) {
+              void navigator.clipboard
+                .writeText(getBoardClipboardPlainTextFallback(payload))
+                .then(() => {
+                  payload.clipboardSynced = true;
+                })
+                .catch(() => {
+                  // Ignore permission errors in restricted contexts; internal paste still works
+                });
+            }
+          }, 0);
+        }
+        return;
+      }
+
+      const isG = code === 'KeyG' || key === 'g';
+      if (
+        isG &&
+        activeToolRef.current === 'cursor' &&
+        getSelectionCount(multiSelectionRef.current) >= 2
+      ) {
+        event.preventDefault();
+        if (event.shiftKey) {
+          handleUngroupSelected();
+        } else {
+          handleGroupSelected();
+        }
+        return;
+      }
+
       const isZ = code === 'KeyZ' || key === 'z';
       const isY = code === 'KeyY' || key === 'y';
 
@@ -1847,22 +2575,52 @@ export default function App() {
       }
     };
 
-    const handlePaste = (event: ClipboardEvent) => {
-      if (
-        driveModalMode !== 'none' ||
-        driveConflict !== null ||
-        projectToDelete !== null ||
-        projectsModalOpen
-      ) {
-        return;
-      }
-      if (isEditableTarget(event.target)) return;
+    const handleCopy = (event: ClipboardEvent) => {
+      if (isModalOpen()) return;
+      if (isEditableTarget(event.target) || editingTextIdRef.current !== null) return;
+      if (hasNonEmptyDomTextSelection()) return;
+      if (activeToolRef.current !== 'cursor') return;
 
-      const files = extractImageFilesFromClipboard(event.clipboardData);
-      if (files.length === 0) return;
+      let payload =
+        pendingCopyTokenRef.current &&
+        boardClipboardRef.current?.token === pendingCopyTokenRef.current
+          ? boardClipboardRef.current
+          : null;
+
+      if (!payload) {
+        payload = handleCopySelectedObjects();
+      }
+      pendingCopyTokenRef.current = null;
+
+      if (!payload || !event.clipboardData) return;
 
       event.preventDefault();
-      void handleInsertImageFiles(files);
+      event.clipboardData.setData(BOARD_CLIPBOARD_MIME, payload.token);
+      event.clipboardData.setData('text/plain', getBoardClipboardPlainTextFallback(payload));
+      payload.clipboardSynced = true;
+    };
+
+    const handlePaste = (event: ClipboardEvent) => {
+      if (isModalOpen()) return;
+      if (isEditableTarget(event.target) || editingTextIdRef.current !== null) return;
+
+      const clipboardMarker = event.clipboardData?.getData(BOARD_CLIPBOARD_MIME) ?? '';
+      const currentBoardClipboard = boardClipboardRef.current;
+      const matchesBoardClipboard =
+        Boolean(currentBoardClipboard) && clipboardMarker === currentBoardClipboard?.token;
+
+      const files = extractImageFilesFromClipboard(event.clipboardData);
+      if (files.length > 0 && !matchesBoardClipboard) {
+        boardClipboardRef.current = null;
+        event.preventDefault();
+        void handleInsertImageFiles(files);
+        return;
+      }
+
+      if (activeToolRef.current === 'cursor' && currentBoardClipboard) {
+        event.preventDefault();
+        handlePasteBoardClipboard();
+      }
     };
 
     const preventWindowFileDrop = (event: DragEvent) => {
@@ -1872,11 +2630,13 @@ export default function App() {
     };
 
     window.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('copy', handleCopy);
     window.addEventListener('paste', handlePaste);
     window.addEventListener('dragover', preventWindowFileDrop);
     window.addEventListener('drop', preventWindowFileDrop);
     return () => {
       window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('copy', handleCopy);
       window.removeEventListener('paste', handlePaste);
       window.removeEventListener('dragover', preventWindowFileDrop);
       window.removeEventListener('drop', preventWindowFileDrop);
@@ -1884,15 +2644,23 @@ export default function App() {
   }, [
     driveConflict,
     driveModalMode,
+    handleCopySelectedObjects,
     handleDeleteImage,
+    handleDeleteSelected,
     handleDeleteStroke,
     handleDeleteText,
+    handleGroupSelected,
     handleInsertImageFiles,
     handleManualSaveProject,
+    handlePasteBoardClipboard,
     handleRedo,
+    handleSelectImage,
+    handleSelectStroke,
     handleSelectText,
+    handleSetMultiSelection,
     handleStartEditText,
     handleUndo,
+    handleUngroupSelected,
     projectToDelete,
     projectsModalOpen,
   ]);
@@ -1974,12 +2742,33 @@ export default function App() {
       workspaceRef.current = nextWorkspace;
       setWorkspace(nextWorkspace);
       delete savedFileHandlesRef.current[projectId];
+      clearProjectAutosaveCache(projectId);
       void clearProjectWebDirHandle(projectId);
       lastSavedProjectsRef.current.delete(projectId);
       if (replacementProject) {
         lastSavedProjectsRef.current.set(replacementProject.id, replacementProject);
       }
       lastSavedActiveIdRef.current = nextWorkspace.activeProjectId;
+
+      const removedBoardIds = target.boards.map((b) => b.id);
+      for (const bId of removedBoardIds) {
+        delete boardScrollPositionsRef.current[bId];
+      }
+      if (removedBoardIds.length > 0) {
+        setBoardHistories((prev) => {
+          let mutated = false;
+          const next = { ...prev };
+          for (const bId of removedBoardIds) {
+            if (bId in next) {
+              delete next[bId];
+              mutated = true;
+            }
+          }
+          if (!mutated) return prev;
+          boardHistoriesRef.current = next;
+          return next;
+        });
+      }
 
       void deleteProjectFromIndexedDb(
         projectId,
@@ -2003,27 +2792,32 @@ export default function App() {
 
   /* ───────────────────────── Board Mutations ───────────────────────── */
 
-  const handleSelectBoard = (boardId: string) => {
-    if (boardId === activeBoard.id) return;
-    finalizeActiveText();
-    updateProject(activeProject.id, (p) => ({ ...p, activeBoardId: boardId }));
-    setConfirmDeleteBoardId(null);
-    setEditingTopBoard(false);
-  };
+  const handleSelectBoard = useCallback(
+    (boardId: string) => {
+      const { project, board } = getActiveIds();
+      if (boardId === board.id) return;
+      finalizeActiveText();
+      updateProject(project.id, (p) => ({ ...p, activeBoardId: boardId }));
+      setConfirmDeleteBoardId(null);
+      setEditingTopBoard(false);
+    },
+    [finalizeActiveText, getActiveIds, updateProject]
+  );
 
-  const handleCreateBoard = () => {
+  const handleCreateBoard = useCallback(() => {
     finalizeActiveText();
-    const nextNum = activeProject.boards.length + 1;
+    const { project } = getActiveIds();
+    const nextNum = project.boards.length + 1;
     const newBoard = createBoard(`Доска ${nextNum}`);
-    updateProject(activeProject.id, (p) => ({
+    updateProject(project.id, (p) => ({
       ...p,
       boards: [...p.boards, newBoard],
       activeBoardId: newBoard.id,
     }));
     setConfirmDeleteBoardId(null);
-  };
+  }, [finalizeActiveText, getActiveIds, updateProject]);
 
-  const startBoardRename = (board: Board, fromTopBar = false) => {
+  const startBoardRename = useCallback((board: Board, fromTopBar = false) => {
     setConfirmDeleteBoardId(null);
     if (fromTopBar) {
       setEditingTopBoard(true);
@@ -2032,45 +2826,72 @@ export default function App() {
       setEditingBoardId(board.id);
       setEditingTopBoard(false);
     }
+    editingBoardNameRef.current = board.name;
     setEditingBoardName(board.name);
-  };
+  }, []);
 
-  const commitBoardRename = (boardId: string) => {
-    const trimmed = editingBoardName.trim();
-    if (trimmed) {
-      updateProject(activeProject.id, (p) => ({
-        ...p,
-        boards: p.boards.map((b) => (b.id === boardId ? { ...b, name: trimmed } : b)),
-      }));
-    }
+  const handleStartRenameSidebarBoard = useCallback(
+    (board: Board) => {
+      startBoardRename(board, false);
+    },
+    [startBoardRename]
+  );
+
+  const handleCancelRenameBoard = useCallback(() => {
     setEditingBoardId(null);
-    setEditingTopBoard(false);
+    editingBoardNameRef.current = '';
     setEditingBoardName('');
-  };
+  }, []);
 
-  const handleDeleteBoard = (boardId: string) => {
-    updateProject(activeProject.id, (p) => {
-      const remaining = p.boards.filter((b) => b.id !== boardId);
-      if (remaining.length === 0) {
-        const fresh = createBoard('Доска 1');
-        return { ...p, boards: [fresh], activeBoardId: fresh.id };
-      }
-      const nextActive =
-        p.activeBoardId === boardId
-          ? remaining[Math.max(0, p.boards.findIndex((b) => b.id === boardId) - 1)].id
-          : p.activeBoardId;
-      return { ...p, boards: remaining, activeBoardId: nextActive };
-    });
-    delete boardScrollPositionsRef.current[boardId];
-    setBoardHistories((prev) => {
-      if (!(boardId in prev)) return prev;
-      const next = { ...prev };
-      delete next[boardId];
-      boardHistoriesRef.current = next;
-      return next;
-    });
+  const handleCancelDeleteBoard = useCallback(() => {
     setConfirmDeleteBoardId(null);
-  };
+  }, []);
+
+  const commitBoardRename = useCallback(
+    (boardId: string) => {
+      const trimmed = editingBoardNameRef.current.trim();
+      if (trimmed) {
+        const { project } = getActiveIds();
+        updateProject(project.id, (p) => ({
+          ...p,
+          boards: p.boards.map((b) => (b.id === boardId ? { ...b, name: trimmed } : b)),
+        }));
+      }
+      setEditingBoardId(null);
+      setEditingTopBoard(false);
+      editingBoardNameRef.current = '';
+      setEditingBoardName('');
+    },
+    [getActiveIds, updateProject]
+  );
+
+  const handleDeleteBoard = useCallback(
+    (boardId: string) => {
+      const { project } = getActiveIds();
+      updateProject(project.id, (p) => {
+        const remaining = p.boards.filter((b) => b.id !== boardId);
+        if (remaining.length === 0) {
+          const fresh = createBoard('Доска 1');
+          return { ...p, boards: [fresh], activeBoardId: fresh.id };
+        }
+        const nextActive =
+          p.activeBoardId === boardId
+            ? remaining[Math.max(0, p.boards.findIndex((b) => b.id === boardId) - 1)].id
+            : p.activeBoardId;
+        return { ...p, boards: remaining, activeBoardId: nextActive };
+      });
+      delete boardScrollPositionsRef.current[boardId];
+      setBoardHistories((prev) => {
+        if (!(boardId in prev)) return prev;
+        const next = { ...prev };
+        delete next[boardId];
+        boardHistoriesRef.current = next;
+        return next;
+      });
+      setConfirmDeleteBoardId(null);
+    },
+    [getActiveIds, updateProject]
+  );
 
   const handleReorderBoards = useCallback(
     (fromIndex: number, toIndex: number) => {
@@ -2322,16 +3143,22 @@ export default function App() {
   /* ───────────────────────── Google Drive Sync & Browser ───────────────────────── */
 
   const fetchDriveFiles = useCallback(async () => {
-    if (!getDriveAccessToken()) return;
+    if (!hasDriveSession()) return;
     setIsLoadingDriveFiles(true);
     setDriveFilesError(null);
     try {
       const files = await listDriveProjects();
       setDriveFiles(files);
+      setDriveTokenNeedsRefresh(false);
     } catch (error: unknown) {
       if (error instanceof DriveApiError && error.code === 'AUTH_REQUIRED') {
-        setHasDriveToken(false);
-        setDriveFiles([]);
+        if (hasDriveSession()) {
+          setDriveTokenNeedsRefresh(true);
+          setDriveFilesError(null);
+        } else {
+          setHasDriveToken(false);
+          setDriveFiles([]);
+        }
       } else {
         const message =
           error instanceof Error
@@ -2393,6 +3220,7 @@ export default function App() {
           ...prev.filter((item) => item.id !== uploadedEntry.id),
         ]);
 
+        setDriveTokenNeedsRefresh(false);
         setDriveModalMode('none');
         showToast(
           mode === 'overwrite'
@@ -2404,8 +3232,12 @@ export default function App() {
       } catch (error: unknown) {
         if (error instanceof DriveApiError) {
           if (error.code === 'AUTH_REQUIRED') {
-            setHasDriveToken(false);
-            pendingDriveActionRef.current = 'sync';
+            if (hasDriveSession()) {
+              setDriveTokenNeedsRefresh(true);
+            } else {
+              setHasDriveToken(false);
+            }
+            pendingDriveActionRef.current = { type: 'sync', mode };
             setDriveModalMode('auth');
             return;
           }
@@ -2442,8 +3274,8 @@ export default function App() {
   const handleSyncDriveClick = useCallback(() => {
     flushActiveTextDraftForSave();
     const { project: latestActiveProject } = getActiveIds();
-    if (!getDriveAccessToken() || !hasDriveToken) {
-      pendingDriveActionRef.current = 'sync';
+    if (!hasDriveSession() || !hasDriveToken) {
+      pendingDriveActionRef.current = { type: 'sync' };
       setDriveModalMode('auth');
       return;
     }
@@ -2473,6 +3305,22 @@ export default function App() {
             localSaveDir: existing.localSaveDir,
           };
           nextProjects = current.projects.map((p) => (p.id === existing.id ? finalProject : p));
+          const oldBoardIds = existing.boards.map((b) => b.id);
+          if (oldBoardIds.length > 0) {
+            setBoardHistories((prev) => {
+              let mutated = false;
+              const next = { ...prev };
+              for (const bId of oldBoardIds) {
+                if (bId in next) {
+                  delete next[bId];
+                  mutated = true;
+                }
+              }
+              if (!mutated) return prev;
+              boardHistoriesRef.current = next;
+              return next;
+            });
+          }
         } else {
           finalProject = { ...downloaded, localSaveDir: undefined };
           nextProjects = [finalProject, ...current.projects];
@@ -2533,13 +3381,15 @@ export default function App() {
 
   const handleOpenDriveFile = useCallback(
     async (file: DriveProjectFile) => {
-      if (!getDriveAccessToken() || !hasDriveToken) {
+      if (!hasDriveSession() || !hasDriveToken) {
+        pendingDriveActionRef.current = { type: 'open', file };
         setDriveModalMode('auth');
         return;
       }
       setOpeningDriveFileId(file.id);
       try {
         const { project: downloaded } = await downloadDriveProject(file);
+        setDriveTokenNeedsRefresh(false);
         const current = workspaceRef.current;
         const existing = current.projects.find(
           (p) => p.driveFileId === file.id || p.id === downloaded.id
@@ -2562,7 +3412,12 @@ export default function App() {
         }
       } catch (error: unknown) {
         if (error instanceof DriveApiError && error.code === 'AUTH_REQUIRED') {
-          setHasDriveToken(false);
+          if (hasDriveSession()) {
+            setDriveTokenNeedsRefresh(true);
+          } else {
+            setHasDriveToken(false);
+          }
+          pendingDriveActionRef.current = { type: 'open', file };
           setDriveModalMode('auth');
           return;
         }
@@ -2577,33 +3432,48 @@ export default function App() {
   );
 
   const handleGoogleSignIn = useCallback(async () => {
+    const wasRefreshingExisting = Boolean(googleUser && hasDriveToken);
     setIsSigningInDrive(true);
     setDriveAuthError(null);
     try {
-      const res = await signInWithGoogleDrive();
+      const res = await signInWithGoogleDrive({
+        loginHint: googleUser?.email ?? undefined,
+      });
       setGoogleUser(res.user);
       setHasDriveToken(true);
+      setDriveTokenNeedsRefresh(false);
       setDriveFilesError(null);
       setDriveAuthError(null);
 
       const pending = pendingDriveActionRef.current;
-      pendingDriveActionRef.current = 'none';
+      pendingDriveActionRef.current = { type: 'none' };
 
       void fetchDriveFiles();
 
-      if (pending === 'sync') {
-        if (activeProject.driveFileId) {
+      if (pending.type === 'sync') {
+        if (pending.mode) {
+          setDriveModalMode('none');
+          await executeDriveUpload(pending.mode, activeProject);
+        } else if (activeProject.driveFileId) {
           setDriveModalMode('overwrite');
         } else {
           setDriveModalMode('none');
           await executeDriveUpload('create', activeProject);
         }
+      } else if (pending.type === 'open') {
+        setDriveModalMode('none');
+        await handleOpenDriveFile(pending.file);
       } else {
         setDriveModalMode('none');
-        showToast(`Вы вошли как ${res.user.email ?? 'пользователь Google'}`, 'success');
+        showToast(
+          wasRefreshingExisting
+            ? 'Доступ к Google Диску обновлён'
+            : `Вы вошли как ${res.user.email ?? 'пользователь Google'}`,
+          'success'
+        );
       }
     } catch (error: unknown) {
-      pendingDriveActionRef.current = 'none';
+      pendingDriveActionRef.current = { type: 'none' };
       const formatted = formatGoogleSignInError(error);
       console.error('[GoogleDriveAuth] Ошибка входа через Google:', {
         code: formatted.code,
@@ -2618,7 +3488,16 @@ export default function App() {
     } finally {
       setIsSigningInDrive(false);
     }
-  }, [activeProject, executeDriveUpload, fetchDriveFiles, isDesktopApp, showToast]);
+  }, [
+    activeProject,
+    executeDriveUpload,
+    fetchDriveFiles,
+    googleUser,
+    handleOpenDriveFile,
+    hasDriveToken,
+    isDesktopApp,
+    showToast,
+  ]);
 
   const handleCancelGoogleSignIn = useCallback(async () => {
     await cancelGoogleDriveSignIn();
@@ -2626,9 +3505,10 @@ export default function App() {
 
   const handleGoogleSignOut = useCallback(async () => {
     await signOutGoogleDrive();
-    pendingDriveActionRef.current = 'none';
+    pendingDriveActionRef.current = { type: 'none' };
     setGoogleUser(null);
     setHasDriveToken(false);
+    setDriveTokenNeedsRefresh(false);
     setDriveAuthError(null);
     setDriveFiles([]);
     setDriveFilesError(null);
@@ -2636,6 +3516,34 @@ export default function App() {
     setDriveModalMode('none');
     showToast('Вы вышли из аккаунта Google');
   }, [showToast]);
+
+  const selectedTextItemForBar = useMemo(
+    () =>
+      selectedTextId !== null
+        ? activeBoard.data.texts.find((t) => t.id === selectedTextId) ?? null
+        : null,
+    [activeBoard.data.texts, selectedTextId]
+  );
+
+  const activeTextControlStyle = useMemo(
+    () =>
+      selectedTextItemForBar ? extractTextStyle(selectedTextItemForBar) : defaultTextStyle,
+    [defaultTextStyle, selectedTextItemForBar]
+  );
+
+  const handleDuplicateSelectedTextFromBar = useCallback(() => {
+    const id = selectedTextIdRef.current;
+    if (id) {
+      handleDuplicateText(id);
+    }
+  }, [handleDuplicateText]);
+
+  const handleDeleteSelectedTextFromBar = useCallback(() => {
+    const id = selectedTextIdRef.current;
+    if (id) {
+      handleDeleteText(id);
+    }
+  }, [handleDeleteText]);
 
   /* ───────────────────────── Render ───────────────────────── */
 
@@ -3256,16 +4164,13 @@ export default function App() {
             showGoogleAccountFooter={Boolean(googleUser && hasDriveToken)}
             onCreateBoard={handleCreateBoard}
             onSelectBoard={handleSelectBoard}
-            onStartRenameBoard={(board) => startBoardRename(board, false)}
+            onStartRenameBoard={handleStartRenameSidebarBoard}
             onEditingBoardNameChange={setEditingBoardName}
             onCommitRenameBoard={commitBoardRename}
-            onCancelRenameBoard={() => {
-              setEditingBoardId(null);
-              setEditingBoardName('');
-            }}
+            onCancelRenameBoard={handleCancelRenameBoard}
             onRequestDeleteBoard={setConfirmDeleteBoardId}
             onConfirmDeleteBoard={handleDeleteBoard}
-            onCancelDeleteBoard={() => setConfirmDeleteBoardId(null)}
+            onCancelDeleteBoard={handleCancelDeleteBoard}
             onReorderBoards={handleReorderBoards}
             onUpdateBoardThumbnail={handleUpdateBoardThumbnail}
             onNotify={showToast}
@@ -3291,36 +4196,26 @@ export default function App() {
                 brushType={brushType}
                 brushConfig={activeBrushConfig}
                 collapsed={brushBarCollapsed}
-                onToggleCollapsed={() => setBrushBarCollapsed((prev) => !prev)}
+                onToggleCollapsed={handleToggleBrushBarCollapsed}
                 onSelectBrushType={setBrushType}
                 onUpdateBrushConfig={handleUpdateBrushConfig}
               />
             )}
 
             {activeTool !== 'brush' &&
-              (activeTool === 'text' ||
-                activeBoard.data.texts.some((t) => t.id === selectedTextId)) && (() => {
-                const selectedTextItem =
-                  selectedTextId !== null
-                    ? activeBoard.data.texts.find((t) => t.id === selectedTextId) ?? null
-                    : null;
-                return (
-                  <TextControlsBar
-                    style={
-                      selectedTextItem
-                        ? extractTextStyle(selectedTextItem)
-                        : defaultTextStyle
-                    }
-                    hasSelection={selectedTextItem !== null}
-                    onUpdateStyle={handleUpdateTextStyle}
-                    onDeleteSelected={
-                      selectedTextItem
-                        ? () => handleDeleteText(selectedTextItem.id)
-                        : undefined
-                    }
-                  />
-                );
-              })()}
+              (activeTool === 'text' || selectedTextItemForBar !== null) && (
+                <TextControlsBar
+                  style={activeTextControlStyle}
+                  hasSelection={selectedTextItemForBar !== null}
+                  onUpdateStyle={handleUpdateTextStyle}
+                  onDuplicateSelected={
+                    selectedTextItemForBar ? handleDuplicateSelectedTextFromBar : undefined
+                  }
+                  onDeleteSelected={
+                    selectedTextItemForBar ? handleDeleteSelectedTextFromBar : undefined
+                  }
+                />
+              )}
 
             <BoardCanvas
               key={activeBoard.id}
@@ -3332,6 +4227,7 @@ export default function App() {
               selectedStrokeId={selectedStrokeId}
               selectedImageId={selectedImageId}
               selectedTextId={selectedTextId}
+              multiSelection={multiSelection}
               editingTextId={editingTextId}
               activeTool={activeTool}
               brushType={brushType}
@@ -3341,11 +4237,14 @@ export default function App() {
               onEraseStrokes={handleEraseStrokes}
               onSelectStroke={handleSelectStroke}
               onCommitStrokeTransform={handleCommitStrokeTransform}
+              onUpdateStrokeStyle={handleUpdateStrokeStyle}
               onDeleteStroke={handleDeleteStroke}
+              onDuplicateStroke={handleDuplicateStroke}
               onMoveStrokeLayer={handleMoveStrokeLayer}
               onSelectImage={handleSelectImage}
               onCommitImageTransform={handleCommitImageTransform}
               onDeleteImage={handleDeleteImage}
+              onDuplicateImage={handleDuplicateImage}
               onMoveImageLayer={handleMoveImageLayer}
               onCreateTextAtPoint={handleCreateTextAtPoint}
               onSelectText={handleSelectText}
@@ -3354,15 +4253,20 @@ export default function App() {
               onCommitTextContent={handleCommitTextContent}
               onCommitTextTransform={handleCommitTextTransform}
               onDeleteText={handleDeleteText}
+              onDuplicateText={handleDuplicateText}
+              onSetMultiSelection={handleSetMultiSelection}
+              onCommitGroupMove={handleCommitGroupMove}
+              onGroupSelected={handleGroupSelected}
+              onUngroupSelected={handleUngroupSelected}
+              onDuplicateSelected={handleDuplicateSelected}
+              onDeleteSelected={handleDeleteSelected}
               onRequestExpandSheet={handleRequestExpandSheet}
             />
 
             {/* Bottom Manual Expansion Strip */}
             <div
               onPointerDown={() => {
-                setSelectedStrokeId(null);
-                setSelectedImageId(null);
-                handleSelectText(null);
+                handleSetMultiSelection(EMPTY_BOARD_SELECTION);
               }}
               className="w-full border-t border-zinc-100 bg-white px-6 py-8 flex flex-col items-center justify-center gap-2.5"
             >
@@ -3407,11 +4311,14 @@ export default function App() {
             <div className="flex items-start justify-between gap-3">
               <div>
                 <h2 id="drive-auth-title" className="text-base font-semibold text-zinc-950">
-                  Выгрузка в Google Диск
+                  {hasDriveToken && googleUser
+                    ? 'Обновить доступ к Google Диску'
+                    : 'Выгрузка в Google Диск'}
                 </h2>
                 <p className="mt-1.5 text-sm text-zinc-600 leading-relaxed">
-                  Войдите в аккаунт Google, чтобы сохранить файл проекта «{activeProject.name}» на
-                  ваш Google Диск.
+                  {hasDriveToken && googleUser
+                    ? `Срок действия токена доступа для ${googleUser.email ?? 'аккаунта Google'} истёк. Подтвердите доступ, чтобы продолжить работу с Google Диском.`
+                    : `Войдите в аккаунт Google, чтобы сохранить файл проекта «${activeProject.name}» на ваш Google Диск.`}
                 </p>
               </div>
               <button
@@ -3420,7 +4327,7 @@ export default function App() {
                   if (isSigningInDrive) {
                     void handleCancelGoogleSignIn();
                   }
-                  pendingDriveActionRef.current = 'none';
+                  pendingDriveActionRef.current = { type: 'none' };
                   setDriveAuthError(null);
                   setDriveModalMode('none');
                 }}
@@ -3476,7 +4383,9 @@ export default function App() {
                     ? isDesktopApp
                       ? 'Ожидание входа в браузере…'
                       : 'Вход…'
-                    : 'Войти через Google'}
+                    : hasDriveToken && googleUser
+                      ? 'Обновить доступ через Google'
+                      : 'Войти через Google'}
                 </span>
               </button>
 
@@ -3487,7 +4396,7 @@ export default function App() {
                     void handleCancelGoogleSignIn();
                     return;
                   }
-                  pendingDriveActionRef.current = 'none';
+                  pendingDriveActionRef.current = { type: 'none' };
                   setDriveAuthError(null);
                   setDriveModalMode('none');
                 }}
@@ -3625,6 +4534,7 @@ export default function App() {
         activeProjectSyncStatus={activeProjectSyncStatus}
         googleUserEmail={googleUser?.email ?? null}
         hasDriveToken={hasDriveToken}
+        driveTokenNeedsRefresh={driveTokenNeedsRefresh}
         isSigningInDrive={isSigningInDrive}
         isSyncingDrive={isUploadingDrive}
         driveFiles={driveFiles}

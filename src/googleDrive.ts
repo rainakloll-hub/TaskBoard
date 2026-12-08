@@ -7,6 +7,15 @@ import {
   User,
 } from 'firebase/auth';
 import firebaseConfig from '../firebase-applet-config.json';
+import {
+  clearPersistedGoogleSession,
+  computeTokenExpiresAt,
+  isAccessTokenFresh,
+  loadPersistedGoogleSession,
+  loadWebGoogleSessionSync,
+  PersistedGoogleSession,
+  savePersistedGoogleSession,
+} from './googleDriveSession';
 import { getDesktopBridge } from './projectFileSystem';
 import { parseProjectFromJsonText, Project } from './projectStorage';
 
@@ -35,6 +44,7 @@ interface GisTokenClient {
   requestAccessToken: (overrideConfig?: {
     prompt?: string;
     include_granted_scopes?: boolean;
+    hint?: string;
   }) => void;
 }
 
@@ -44,6 +54,7 @@ interface GoogleIdentityOAuth2 {
     scope: string;
     include_granted_scopes?: boolean;
     prompt?: string;
+    hint?: string;
     callback: (response: GisTokenResponse) => void;
     error_callback?: (error: GisErrorResponse) => void;
   }) => GisTokenClient;
@@ -68,11 +79,47 @@ const provider = new GoogleAuthProvider();
 SCOPES.forEach((scope) => provider.addScope(scope));
 provider.setCustomParameters({ prompt: 'select_account' });
 
+const SILENT_REFRESH_TIMEOUT_MS = 8000;
+
 let isSigningIn = false;
+let isRestoringSession = false;
+let sessionGeneration = 0;
 let cachedAccessToken: string | null = null;
+let cachedAccessTokenExpiresAt = 0;
 let cachedFallbackUser: DriveAuthUser | null = null;
 let gisLoadPromise: Promise<GoogleIdentityOAuth2 | null> | null = null;
+let inFlightSilentRefresh: Promise<string | null> | null = null;
 let forceConsentPrompt = false;
+const authStateListeners = new Set<(user: DriveAuthUser | null, hasAccessToken: boolean) => void>();
+
+const toDriveAuthUser = (user: Pick<User, 'uid' | 'email' | 'displayName' | 'photoURL'>): DriveAuthUser => ({
+  uid: user.uid,
+  email: user.email ?? null,
+  displayName: user.displayName ?? null,
+  photoURL: user.photoURL ?? null,
+});
+
+const notifyAuthStateListeners = (user: DriveAuthUser | null, hasAuthorizedAccount: boolean): void => {
+  authStateListeners.forEach((listener) => {
+    try {
+      listener(user, hasAuthorizedAccount);
+    } catch {
+      // Ignore individual listener errors
+    }
+  });
+};
+
+const invalidateCachedAccessToken = (): void => {
+  cachedAccessToken = null;
+  cachedAccessTokenExpiresAt = 0;
+  if (cachedFallbackUser) {
+    void savePersistedGoogleSession({
+      user: cachedFallbackUser,
+      accessToken: null,
+      expiresAt: 0,
+    });
+  }
+};
 
 export class GoogleSignInError extends Error {
   code: string;
@@ -202,29 +249,92 @@ export const preloadGoogleIdentityScript = (): Promise<GoogleIdentityOAuth2 | nu
 export const initDriveAuth = (
   onAuthState: (user: DriveAuthUser | null, hasAccessToken: boolean) => void
 ) => {
-  if (isHttpOrHttpsWindow() && !getDesktopBridge() && firebaseConfig.oAuthClientId) {
+  let disposed = false;
+  const listener = (user: DriveAuthUser | null, hasAccessToken: boolean) => {
+    if (!disposed) {
+      onAuthState(user, hasAccessToken);
+    }
+  };
+  authStateListeners.add(listener);
+
+  const isDesktop = Boolean(getDesktopBridge());
+  if (isHttpOrHttpsWindow() && !isDesktop && firebaseConfig.oAuthClientId) {
     void preloadGoogleIdentityScript();
   }
 
-  return onAuthStateChanged(auth, (user) => {
-    if (cachedAccessToken && cachedFallbackUser) {
-      onAuthState(cachedFallbackUser, true);
+  const applyRestoredSession = (session: PersistedGoogleSession) => {
+    cachedFallbackUser = session.user;
+    if (isAccessTokenFresh(session.accessToken, session.expiresAt)) {
+      cachedAccessToken = session.accessToken;
+      cachedAccessTokenExpiresAt = session.expiresAt;
+    } else {
+      cachedAccessToken = null;
+      cachedAccessTokenExpiresAt = 0;
+    }
+
+    // Keep user authorized in UI even if the 1-hour access token has expired
+    listener(session.user, true);
+
+    if (!isDesktop && !cachedAccessToken) {
+      void trySilentWebTokenRefresh(session.user.email);
+    }
+  };
+
+  if (cachedFallbackUser) {
+    listener(cachedFallbackUser, true);
+    if (!isDesktop && !isAccessTokenFresh(cachedAccessToken, cachedAccessTokenExpiresAt)) {
+      void trySilentWebTokenRefresh(cachedFallbackUser.email);
+    }
+  } else if (!isDesktop) {
+    const webSession = loadWebGoogleSessionSync();
+    if (webSession) {
+      applyRestoredSession(webSession);
+    }
+  } else {
+    const restoreGen = sessionGeneration;
+    isRestoringSession = true;
+    void loadPersistedGoogleSession()
+      .then((desktopSession) => {
+        isRestoringSession = false;
+        if (disposed || sessionGeneration !== restoreGen) {
+          return;
+        }
+        if (desktopSession) {
+          applyRestoredSession(desktopSession);
+        } else if (!isSigningIn && !cachedFallbackUser) {
+          const currentFbUser = auth.currentUser;
+          if (currentFbUser && isAccessTokenFresh(cachedAccessToken, cachedAccessTokenExpiresAt)) {
+            listener(toDriveAuthUser(currentFbUser), true);
+          } else {
+            listener(null, false);
+          }
+        }
+      })
+      .catch(() => {
+        isRestoringSession = false;
+      });
+  }
+
+  const unsubscribeFirebase = onAuthStateChanged(auth, (user) => {
+    if (disposed || isRestoringSession || isSigningIn) {
       return;
     }
-    if (user) {
-      if (cachedAccessToken) {
-        onAuthState(user, true);
-      } else if (!isSigningIn) {
-        cachedAccessToken = null;
-        cachedFallbackUser = null;
-        onAuthState(user, false);
-      }
-    } else if (!isSigningIn) {
-      cachedAccessToken = null;
-      cachedFallbackUser = null;
-      onAuthState(null, false);
+    if (cachedFallbackUser) {
+      listener(cachedFallbackUser, true);
+      return;
+    }
+    if (user && isAccessTokenFresh(cachedAccessToken, cachedAccessTokenExpiresAt)) {
+      listener(toDriveAuthUser(user), true);
+    } else {
+      listener(null, false);
     }
   });
+
+  return () => {
+    disposed = true;
+    authStateListeners.delete(listener);
+    unsubscribeFirebase();
+  };
 };
 
 const fetchGoogleDriveUserProfile = async (accessToken: string): Promise<DriveAuthUser> => {
@@ -248,6 +358,7 @@ const fetchGoogleDriveUserProfile = async (accessToken: string): Promise<DriveAu
 
     if (response.status === 401 || response.status === 403) {
       cachedAccessToken = null;
+      cachedAccessTokenExpiresAt = 0;
       throw new GoogleSignInError(
         'auth/drive-api-unavailable',
         detail || `Google Drive API отклонил доступ (HTTP ${response.status}).`
@@ -278,11 +389,21 @@ const fetchGoogleDriveUserProfile = async (accessToken: string): Promise<DriveAu
 };
 
 const finalizeAccessTokenSignIn = async (
-  accessToken: string
+  accessToken: string,
+  expiresInSeconds?: number
 ): Promise<{ user: DriveAuthUser; accessToken: string }> => {
-  cachedAccessToken = accessToken;
+  const expiresAt = computeTokenExpiresAt(expiresInSeconds);
   const profile = await fetchGoogleDriveUserProfile(accessToken);
+  sessionGeneration += 1;
+  cachedAccessToken = accessToken;
+  cachedAccessTokenExpiresAt = expiresAt;
   cachedFallbackUser = profile;
+  await savePersistedGoogleSession({
+    user: profile,
+    accessToken,
+    expiresAt,
+  });
+  notifyAuthStateListeners(profile, true);
   return {
     user: profile,
     accessToken,
@@ -304,28 +425,59 @@ const hasGrantedDriveScope = (
 
 const requestTokenViaGis = (
   oauth2: GoogleIdentityOAuth2,
-  clientId: string
-): Promise<string> =>
-  new Promise<string>((resolve, reject) => {
+  clientId: string,
+  options?: { silent?: boolean; loginHint?: string | null }
+): Promise<{ accessToken: string; expiresIn: number }> =>
+  new Promise<{ accessToken: string; expiresIn: number }>((resolve, reject) => {
     let settled = false;
-    const settleResolve = (token: string) => {
+    let timeoutId: number | null = null;
+    const clearPendingTimeout = () => {
+      if (timeoutId !== null && typeof window !== 'undefined') {
+        window.clearTimeout(timeoutId);
+        timeoutId = null;
+      }
+    };
+    const settleResolve = (result: { accessToken: string; expiresIn: number }) => {
       if (settled) return;
       settled = true;
-      resolve(token);
+      clearPendingTimeout();
+      resolve(result);
     };
     const settleReject = (err: Error) => {
       if (settled) return;
       settled = true;
+      clearPendingTimeout();
       reject(err);
     };
 
     try {
-      const promptMode = forceConsentPrompt ? 'consent' : 'select_account';
+      const isSilent = Boolean(options?.silent);
+      const hint = options?.loginHint?.trim() || undefined;
+      const promptMode = isSilent
+        ? ''
+        : forceConsentPrompt
+          ? 'consent'
+          : hint
+            ? ''
+            : 'select_account';
+
+      if (isSilent && typeof window !== 'undefined') {
+        timeoutId = window.setTimeout(() => {
+          settleReject(
+            new GoogleSignInError(
+              'auth/silent-refresh-timeout',
+              'Тихое обновление токена Google не завершилось вовремя.'
+            )
+          );
+        }, SILENT_REFRESH_TIMEOUT_MS);
+      }
+
       const tokenClient = oauth2.initTokenClient({
         client_id: clientId,
         scope: SCOPES.join(' '),
         include_granted_scopes: false,
         prompt: promptMode,
+        hint,
         callback: (response: GisTokenResponse) => {
           if (response.error) {
             const mappedCode =
@@ -373,7 +525,10 @@ const requestTokenViaGis = (
           }
 
           forceConsentPrompt = false;
-          settleResolve(response.access_token);
+          settleResolve({
+            accessToken: response.access_token,
+            expiresIn: Number(response.expires_in) || 3600,
+          });
         },
         error_callback: (err: GisErrorResponse) => {
           const errType = err?.type || 'unknown';
@@ -410,6 +565,7 @@ const requestTokenViaGis = (
       tokenClient.requestAccessToken({
         prompt: promptMode,
         include_granted_scopes: false,
+        hint,
       });
     } catch (err) {
       settleReject(
@@ -420,7 +576,61 @@ const requestTokenViaGis = (
     }
   });
 
-export const signInWithGoogleDrive = async (): Promise<{
+const trySilentWebTokenRefresh = async (loginHint?: string | null): Promise<string | null> => {
+  if (getDesktopBridge() || !isHttpOrHttpsWindow()) return null;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return null;
+  const clientId = (firebaseConfig.oAuthClientId || '').trim();
+  if (!clientId) return null;
+
+  if (inFlightSilentRefresh) {
+    return inFlightSilentRefresh;
+  }
+
+  const startGeneration = sessionGeneration;
+  const run = (async (): Promise<string | null> => {
+    try {
+      const oauth2 =
+        window.google?.accounts?.oauth2 ?? (await preloadGoogleIdentityScript());
+      if (!oauth2 || sessionGeneration !== startGeneration || !cachedFallbackUser) {
+        return null;
+      }
+
+      const hint = loginHint ?? cachedFallbackUser.email ?? undefined;
+      const tokenResult = await requestTokenViaGis(oauth2, clientId, {
+        silent: true,
+        loginHint: hint,
+      });
+
+      if (sessionGeneration !== startGeneration || !cachedFallbackUser) {
+        return null;
+      }
+
+      cachedAccessToken = tokenResult.accessToken;
+      cachedAccessTokenExpiresAt = computeTokenExpiresAt(tokenResult.expiresIn);
+      await savePersistedGoogleSession({
+        user: cachedFallbackUser,
+        accessToken: cachedAccessToken,
+        expiresAt: cachedAccessTokenExpiresAt,
+      });
+      notifyAuthStateListeners(cachedFallbackUser, true);
+      return tokenResult.accessToken;
+    } catch {
+      return null;
+    }
+  })();
+
+  inFlightSilentRefresh = run;
+  void run.finally(() => {
+    if (inFlightSilentRefresh === run) {
+      inFlightSilentRefresh = null;
+    }
+  });
+  return run;
+};
+
+export const signInWithGoogleDrive = async (options?: {
+  loginHint?: string | null;
+}): Promise<{
   user: DriveAuthUser;
   accessToken: string;
 }> => {
@@ -430,6 +640,8 @@ export const signInWithGoogleDrive = async (): Promise<{
       'Отсутствует подключение к интернету.'
     );
   }
+
+  const effectiveHint = options?.loginHint ?? cachedFallbackUser?.email ?? undefined;
 
   try {
     isSigningIn = true;
@@ -454,6 +666,7 @@ export const signInWithGoogleDrive = async (): Promise<{
       const desktopResult = await desktopBridge.signInWithGoogle({
         oAuthClientId: clientId,
         scopes: SCOPES,
+        loginHint: effectiveHint,
       });
 
       if (!desktopResult.ok || !desktopResult.accessToken) {
@@ -464,7 +677,7 @@ export const signInWithGoogleDrive = async (): Promise<{
         );
       }
 
-      return await finalizeAccessTokenSignIn(desktopResult.accessToken);
+      return await finalizeAccessTokenSignIn(desktopResult.accessToken, desktopResult.expiresIn);
     }
 
     // 2. Localhost IPv4 check: Google OAuth JavaScript Origins allow http://localhost:<port>, not 127.0.0.1
@@ -482,8 +695,10 @@ export const signInWithGoogleDrive = async (): Promise<{
       const oauth2 =
         window.google?.accounts?.oauth2 ?? (await preloadGoogleIdentityScript());
       if (oauth2) {
-        const accessToken = await requestTokenViaGis(oauth2, clientId);
-        return await finalizeAccessTokenSignIn(accessToken);
+        const tokenResult = await requestTokenViaGis(oauth2, clientId, {
+          loginHint: effectiveHint,
+        });
+        return await finalizeAccessTokenSignIn(tokenResult.accessToken, tokenResult.expiresIn);
       }
     }
 
@@ -496,9 +711,19 @@ export const signInWithGoogleDrive = async (): Promise<{
         'Firebase Auth не вернул OAuth accessToken для Google Drive.'
       );
     }
+    const driveUser = toDriveAuthUser(result.user);
+    const expiresAt = computeTokenExpiresAt(3600);
+    sessionGeneration += 1;
     cachedAccessToken = credential.accessToken;
-    cachedFallbackUser = null;
-    return { user: result.user, accessToken: cachedAccessToken };
+    cachedAccessTokenExpiresAt = expiresAt;
+    cachedFallbackUser = driveUser;
+    await savePersistedGoogleSession({
+      user: driveUser,
+      accessToken: cachedAccessToken,
+      expiresAt,
+    });
+    notifyAuthStateListeners(driveUser, true);
+    return { user: driveUser, accessToken: cachedAccessToken };
   } finally {
     isSigningIn = false;
   }
@@ -669,12 +894,22 @@ export const formatGoogleSignInError = (error: unknown): FormattedGoogleSignInEr
   }
 };
 
-export const getDriveAccessToken = (): string | null => cachedAccessToken;
+export const getDriveAccessToken = (): string | null =>
+  isAccessTokenFresh(cachedAccessToken, cachedAccessTokenExpiresAt) ? cachedAccessToken : null;
+
+export const hasDriveSession = (): boolean =>
+  Boolean(cachedFallbackUser || getDriveAccessToken());
 
 export const signOutGoogleDrive = async (): Promise<void> => {
   const tokenToRevoke = cachedAccessToken;
+  sessionGeneration += 1;
   cachedAccessToken = null;
+  cachedAccessTokenExpiresAt = 0;
   cachedFallbackUser = null;
+  inFlightSilentRefresh = null;
+
+  await clearPersistedGoogleSession();
+
   try {
     await auth.signOut();
   } catch (err) {
@@ -687,14 +922,60 @@ export const signOutGoogleDrive = async (): Promise<void> => {
       // Non-fatal token revocation cleanup
     }
   }
+  notifyAuthStateListeners(null, false);
 };
 
-const requireAccessToken = (): string => {
-  const token = cachedAccessToken;
-  if (!token) {
+const ensureValidAccessToken = async (): Promise<string> => {
+  const freshToken = getDriveAccessToken();
+  if (freshToken) {
+    return freshToken;
+  }
+
+  if (!cachedFallbackUser && !auth.currentUser) {
     throw new DriveApiError('AUTH_REQUIRED', 'Требуется вход в аккаунт Google.');
   }
-  return token;
+
+  const refreshed = await trySilentWebTokenRefresh(cachedFallbackUser?.email);
+  if (refreshed) {
+    return refreshed;
+  }
+
+  invalidateCachedAccessToken();
+  throw new DriveApiError(
+    'AUTH_REQUIRED',
+    'Срок действия токена Google истёк. Подтвердите доступ, чтобы продолжить.'
+  );
+};
+
+const fetchDriveWithAuth = async (
+  executeRequest: (token: string) => Promise<Response>
+): Promise<Response> => {
+  const initialToken = await ensureValidAccessToken();
+  const initialResponse = await executeRequest(initialToken);
+  if (initialResponse.status !== 401) {
+    return initialResponse;
+  }
+
+  invalidateCachedAccessToken();
+
+  const refreshedToken = await trySilentWebTokenRefresh(cachedFallbackUser?.email);
+  if (!refreshedToken) {
+    throw new DriveApiError(
+      'AUTH_REQUIRED',
+      'Срок действия доступа к Google Диску истёк. Подтвердите вход для продолжения.'
+    );
+  }
+
+  const retryResponse = await executeRequest(refreshedToken);
+  if (retryResponse.status === 401) {
+    invalidateCachedAccessToken();
+    throw new DriveApiError(
+      'AUTH_REQUIRED',
+      'Срок действия доступа к Google Диску истёк. Подтвердите вход для продолжения.'
+    );
+  }
+
+  return retryResponse;
 };
 
 const parseDriveErrorDetail = async (response: Response): Promise<string> => {
@@ -713,8 +994,6 @@ export const uploadProjectJsonToDrive = async (params: {
   boardCount: number;
   existingFileId?: string;
 }): Promise<DriveUploadResult> => {
-  const token = requireAccessToken();
-
   const boundary = `listboard_boundary_${Date.now()}`;
   const metadata = {
     name: params.fileName,
@@ -746,19 +1025,16 @@ export const uploadProjectJsonToDrive = async (params: {
       )}?uploadType=multipart&fields=${fields}`
     : `https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=${fields}`;
 
-  const response = await fetch(url, {
-    method: isUpdate ? 'PATCH' : 'POST',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': `multipart/related; boundary=${boundary}`,
-    },
-    body: multipartBody,
-  });
-
-  if (response.status === 401) {
-    cachedAccessToken = null;
-    throw new DriveApiError('AUTH_REQUIRED', 'Сессия Google истекла. Войдите снова.');
-  }
+  const response = await fetchDriveWithAuth((token) =>
+    fetch(url, {
+      method: isUpdate ? 'PATCH' : 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': `multipart/related; boundary=${boundary}`,
+      },
+      body: multipartBody,
+    })
+  );
 
   if (response.status === 404 && isUpdate) {
     throw new DriveApiError(
@@ -779,8 +1055,6 @@ export const uploadProjectJsonToDrive = async (params: {
 };
 
 export const listDriveProjects = async (): Promise<DriveProjectFile[]> => {
-  const token = requireAccessToken();
-
   const searchParams = new URLSearchParams({
     q: "trashed = false and mimeType != 'application/vnd.google-apps.folder'",
     orderBy: 'modifiedTime desc',
@@ -788,19 +1062,13 @@ export const listDriveProjects = async (): Promise<DriveProjectFile[]> => {
     fields: 'files(id,name,modifiedTime,size,webViewLink,appProperties)',
   });
 
-  const response = await fetch(
-    `https://www.googleapis.com/drive/v3/files?${searchParams.toString()}`,
-    {
+  const response = await fetchDriveWithAuth((token) =>
+    fetch(`https://www.googleapis.com/drive/v3/files?${searchParams.toString()}`, {
       headers: {
         Authorization: `Bearer ${token}`,
       },
-    }
+    })
   );
-
-  if (response.status === 401) {
-    cachedAccessToken = null;
-    throw new DriveApiError('AUTH_REQUIRED', 'Сессия Google истекла. Войдите снова.');
-  }
 
   if (!response.ok) {
     const detail = await parseDriveErrorDetail(response);
@@ -827,21 +1095,13 @@ export const listDriveProjects = async (): Promise<DriveProjectFile[]> => {
 export const downloadDriveProject = async (
   file: DriveProjectFile
 ): Promise<{ project: Project; file: DriveProjectFile }> => {
-  const token = requireAccessToken();
-
-  const response = await fetch(
-    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(file.id)}?alt=media`,
-    {
+  const response = await fetchDriveWithAuth((token) =>
+    fetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(file.id)}?alt=media`, {
       headers: {
         Authorization: `Bearer ${token}`,
       },
-    }
+    })
   );
-
-  if (response.status === 401) {
-    cachedAccessToken = null;
-    throw new DriveApiError('AUTH_REQUIRED', 'Сессия Google истекла. Войдите снова.');
-  }
 
   if (response.status === 404) {
     throw new DriveApiError('FILE_NOT_FOUND', 'Файл проекта на Google Диске не найден.');

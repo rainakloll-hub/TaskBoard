@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlignCenter,
   AlignLeft,
@@ -6,6 +6,7 @@ import {
   Bold,
   Check,
   ChevronDown,
+  Copy,
   Italic,
   Minus,
   PaintBucket,
@@ -42,6 +43,7 @@ export interface TextItem extends TextStyle {
   x: number;
   y: number;
   width: number;
+  groupId?: string;
 }
 
 export const MIN_TEXT_WIDTH = 88;
@@ -179,6 +181,11 @@ export const normalizeTextItem = (raw: unknown): TextItem | null => {
   const x = typeof t.x === 'number' && Number.isFinite(t.x) ? roundCoord(t.x) : 40;
   const y = typeof t.y === 'number' && Number.isFinite(t.y) ? Math.max(0, roundCoord(t.y)) : 40;
 
+  const groupId =
+    typeof t.groupId === 'string' && t.groupId.trim() && t.groupId.trim().length <= 128
+      ? t.groupId.trim()
+      : undefined;
+
   return {
     id: typeof t.id === 'string' && t.id.trim() ? t.id : createTextId(),
     content: typeof t.content === 'string' ? t.content : '',
@@ -197,6 +204,7 @@ export const normalizeTextItem = (raw: unknown): TextItem | null => {
     strikethrough: Boolean(t.strikethrough),
     align: validAlign,
     lineHeight,
+    ...(groupId ? { groupId } : {}),
   };
 };
 
@@ -282,12 +290,15 @@ export const useBoardTextInteraction = ({
   onCommitTextTransform: (textId: string, nextGeom: TextGeometry) => void;
   onRequestExpandSheet?: (minHeight: number) => void;
 }) => {
+  const [isInteracting, setIsInteracting] = useState(false);
   const [draftGeom, setDraftGeom] = useState<{ id: string; geom: TextGeometry } | null>(null);
   const [isResizingWidth, setIsResizingWidth] = useState(false);
 
   const interactionRef = useRef<TextInteractionState | null>(null);
   const draftGeomRef = useRef<{ id: string; geom: TextGeometry } | null>(null);
   draftGeomRef.current = draftGeom;
+  const moveRafRef = useRef<number | null>(null);
+  const pendingPointerRef = useRef<{ clientX: number; clientY: number } | null>(null);
 
   const activeToolRef = useRef(activeTool);
   activeToolRef.current = activeTool;
@@ -360,9 +371,23 @@ export const useBoardTextInteraction = ({
 
   const endInteraction = useCallback(
     (commit: boolean) => {
+      if (moveRafRef.current !== null) {
+        window.cancelAnimationFrame(moveRafRef.current);
+        moveRafRef.current = null;
+      }
+      const pending = pendingPointerRef.current;
+      pendingPointerRef.current = null;
+      if (commit && pending && interactionRef.current) {
+        applyInteractionAt(pending.clientX, pending.clientY);
+      }
+
       const state = interactionRef.current;
-      if (!state) return;
+      if (!state) {
+        setIsInteracting(false);
+        return;
+      }
       interactionRef.current = null;
+      setIsInteracting(false);
       setIsResizingWidth(false);
 
       const finalDraft = draftGeomRef.current;
@@ -380,20 +405,33 @@ export const useBoardTextInteraction = ({
         onStartEditText(state.textId);
       }
     },
-    [onCommitTextTransform, onStartEditText]
+    [applyInteractionAt, onCommitTextTransform, onStartEditText]
   );
 
   useEffect(() => {
+    if (!isInteracting) return;
+
     const handlePointerMove = (e: PointerEvent) => {
       const state = interactionRef.current;
       if (!state || e.pointerId !== state.pointerId) return;
       e.preventDefault();
-      applyInteractionAt(e.clientX, e.clientY);
+      pendingPointerRef.current = { clientX: e.clientX, clientY: e.clientY };
+      if (moveRafRef.current === null) {
+        moveRafRef.current = window.requestAnimationFrame(() => {
+          moveRafRef.current = null;
+          const latest = pendingPointerRef.current;
+          pendingPointerRef.current = null;
+          if (latest) {
+            applyInteractionAt(latest.clientX, latest.clientY);
+          }
+        });
+      }
     };
 
     const handlePointerUp = (e: PointerEvent) => {
       const state = interactionRef.current;
       if (!state || e.pointerId !== state.pointerId) return;
+      pendingPointerRef.current = { clientX: e.clientX, clientY: e.clientY };
       endInteraction(true);
     };
 
@@ -408,11 +446,15 @@ export const useBoardTextInteraction = ({
     window.addEventListener('pointercancel', handlePointerCancel);
 
     return () => {
+      if (moveRafRef.current !== null) {
+        window.cancelAnimationFrame(moveRafRef.current);
+        moveRafRef.current = null;
+      }
       window.removeEventListener('pointermove', handlePointerMove);
       window.removeEventListener('pointerup', handlePointerUp);
       window.removeEventListener('pointercancel', handlePointerCancel);
     };
-  }, [applyInteractionAt, endInteraction]);
+  }, [isInteracting, applyInteractionAt, endInteraction]);
 
   useEffect(() => {
     if (activeTool === 'brush' && interactionRef.current) {
@@ -454,6 +496,7 @@ export const useBoardTextInteraction = ({
         },
         moved: false,
       };
+      setIsInteracting(true);
     },
     [activeTool, editingTextId, onSelectText, onStartEditText]
   );
@@ -481,21 +524,45 @@ export const useBoardTextInteraction = ({
         moved: false,
       };
       setIsResizingWidth(true);
+      setIsInteracting(true);
     },
     [activeTool]
   );
 
-  const resolvedTexts = texts.map((item) =>
-    draftGeom && draftGeom.id === item.id ? { ...item, ...draftGeom.geom } : item
-  );
+  const singleDragOffset = useMemo(() => {
+    if (!draftGeom) return null;
+    const baseItem = texts.find((item) => item.id === draftGeom.id);
+    if (!baseItem) return null;
+    if (baseItem.width === draftGeom.geom.width) {
+      return {
+        id: draftGeom.id,
+        dx: draftGeom.geom.x - baseItem.x,
+        dy: draftGeom.geom.y - baseItem.y,
+      };
+    }
+    return null;
+  }, [texts, draftGeom]);
 
-  const selectedText =
-    selectedTextId !== null
-      ? resolvedTexts.find((item) => item.id === selectedTextId) ?? null
-      : null;
+  const resolvedTexts = useMemo(() => {
+    if (!draftGeom || singleDragOffset) return texts;
+    return texts.map((item) =>
+      item.id === draftGeom.id ? { ...item, ...draftGeom.geom } : item
+    );
+  }, [texts, draftGeom, singleDragOffset]);
+
+  const selectedText = useMemo(() => {
+    if (selectedTextId === null) return null;
+    const base = texts.find((item) => item.id === selectedTextId) ?? null;
+    if (!base) return null;
+    if (draftGeom && draftGeom.id === base.id) {
+      return { ...base, ...draftGeom.geom };
+    }
+    return base;
+  }, [texts, selectedTextId, draftGeom]);
 
   return {
     resolvedTexts,
+    singleDragOffset,
     selectedText,
     isResizingWidth,
     startDragText,
@@ -510,11 +577,15 @@ interface BoardTextTileProps {
   isSelected: boolean;
   isEditing: boolean;
   interactive: boolean;
+  strokeHoverCursor?: 'move' | 'pointer' | null;
+  dragOffsetX?: number;
+  dragOffsetY?: number;
   onPointerDown: (e: React.PointerEvent<HTMLDivElement>, item: TextItem) => void;
   onDoubleClick: (item: TextItem) => void;
   onDraftChange: (textId: string, draftContent: string) => void;
   onCommitContent: (textId: string, nextContent: string, exitEditing: boolean) => void;
   onMeasureSelectedHeight?: (height: number) => void;
+  onMeasureTextHeight?: (textId: string, height: number) => void;
   onRequestExpandSheet?: (minHeight: number) => void;
 }
 
@@ -524,11 +595,15 @@ const BoardTextTile: React.FC<BoardTextTileProps> = React.memo(
     isSelected,
     isEditing,
     interactive,
+    strokeHoverCursor = null,
+    dragOffsetX = 0,
+    dragOffsetY = 0,
     onPointerDown,
     onDoubleClick,
     onDraftChange,
     onCommitContent,
     onMeasureSelectedHeight,
+    onMeasureTextHeight,
     onRequestExpandSheet,
   }) => {
     const containerRef = useRef<HTMLDivElement | null>(null);
@@ -566,23 +641,36 @@ const BoardTextTile: React.FC<BoardTextTileProps> = React.memo(
       ta.setSelectionRange(len, len);
     }, [isEditing]);
 
-    // Observe exact rendered height when selected so the z-20 selection frame hugs the text tightly
+    // Observe exact rendered height so single & multi selection frames and marquee hit-testing match DOM height
     useLayoutEffect(() => {
       const node = containerRef.current;
-      if (!node || !isSelected || !onMeasureSelectedHeight) return;
+      if (!node) return;
+      if (!onMeasureTextHeight && (!isSelected || !onMeasureSelectedHeight)) return;
 
       const report = () => {
         const h = node.offsetHeight;
-        onMeasureSelectedHeight(h);
-        const bottom = itemRef.current.y + h + 160;
-        onRequestExpandSheet?.(bottom);
+        onMeasureTextHeight?.(itemRef.current.id, h);
+        if (isSelected && onMeasureSelectedHeight) {
+          onMeasureSelectedHeight(h);
+          const bottom = itemRef.current.y + h + 160;
+          onRequestExpandSheet?.(bottom);
+        }
       };
 
       report();
       const observer = new ResizeObserver(report);
       observer.observe(node);
       return () => observer.disconnect();
-    }, [isSelected, item.width, item.fontSize, item.lineHeight, draftContent, onMeasureSelectedHeight, onRequestExpandSheet]);
+    }, [
+      isSelected,
+      item.width,
+      item.fontSize,
+      item.lineHeight,
+      draftContent,
+      onMeasureSelectedHeight,
+      onMeasureTextHeight,
+      onRequestExpandSheet,
+    ]);
 
     const typographyStyle: React.CSSProperties = {
       fontFamily: getFontFamilyCss(item.fontFamily),
@@ -599,6 +687,7 @@ const BoardTextTile: React.FC<BoardTextTileProps> = React.memo(
 
     const hasBackground = item.backgroundColor !== 'transparent';
     const isEmpty = (isEditing ? draftContent : item.content).trim().length === 0;
+    const hasOffset = dragOffsetX !== 0 || dragOffsetY !== 0;
 
     return (
       <div
@@ -618,6 +707,8 @@ const BoardTextTile: React.FC<BoardTextTileProps> = React.memo(
           left: `${item.x}px`,
           top: `${item.y}px`,
           width: `${item.width}px`,
+          transform: hasOffset ? `translate3d(${dragOffsetX}px, ${dragOffsetY}px, 0)` : undefined,
+          willChange: hasOffset ? 'transform' : undefined,
           backgroundColor: hasBackground ? item.backgroundColor : 'transparent',
           touchAction: interactive && !isEditing ? 'none' : 'auto',
         }}
@@ -625,6 +716,10 @@ const BoardTextTile: React.FC<BoardTextTileProps> = React.memo(
           interactive
             ? isEditing
               ? 'pointer-events-auto cursor-text select-text'
+              : strokeHoverCursor === 'move'
+              ? 'pointer-events-auto cursor-move select-none'
+              : strokeHoverCursor === 'pointer'
+              ? 'pointer-events-auto cursor-pointer select-none'
               : isSelected
               ? 'pointer-events-auto cursor-move select-none'
               : 'pointer-events-auto cursor-pointer select-none hover:outline-1 hover:outline-blue-400/70'
@@ -703,24 +798,34 @@ BoardTextTile.displayName = 'BoardTextTile';
 export const BoardTextsLayer: React.FC<{
   texts: TextItem[];
   selectedTextId: string | null;
+  multiSelectedTextIds?: ReadonlySet<string> | null;
+  groupDragOffset?: { dx: number; dy: number } | null;
+  singleDragOffset?: { id: string; dx: number; dy: number } | null;
   editingTextId: string | null;
   interactive: boolean;
+  strokeHoverCursor?: 'move' | 'pointer' | null;
   onTextPointerDown: (e: React.PointerEvent<HTMLDivElement>, item: TextItem) => void;
   onTextDoubleClick: (item: TextItem) => void;
   onTextDraftChange: (textId: string, draftContent: string) => void;
   onCommitContent: (textId: string, nextContent: string, exitEditing: boolean) => void;
   onMeasureSelectedHeight: (height: number) => void;
+  onMeasureTextHeight?: (textId: string, height: number) => void;
   onRequestExpandSheet?: (minHeight: number) => void;
-}> = ({
+}> = React.memo(({
   texts,
   selectedTextId,
+  multiSelectedTextIds = null,
+  groupDragOffset = null,
+  singleDragOffset = null,
   editingTextId,
   interactive,
+  strokeHoverCursor = null,
   onTextPointerDown,
   onTextDoubleClick,
   onTextDraftChange,
   onCommitContent,
   onMeasureSelectedHeight,
+  onMeasureTextHeight,
   onRequestExpandSheet,
 }) => {
   if (texts.length === 0) return null;
@@ -728,28 +833,51 @@ export const BoardTextsLayer: React.FC<{
   return (
     <div
       aria-label="Текстовые блоки на доске"
-      className="absolute inset-0 z-[3] pointer-events-none"
+      className="absolute inset-0 z-[8] isolate pointer-events-none"
     >
-      {texts.map((item) => (
-        <BoardTextTile
-          key={item.id}
-          item={item}
-          isSelected={item.id === selectedTextId}
-          isEditing={item.id === editingTextId}
-          interactive={interactive}
-          onPointerDown={onTextPointerDown}
-          onDoubleClick={onTextDoubleClick}
-          onDraftChange={onTextDraftChange}
-          onCommitContent={onCommitContent}
-          onMeasureSelectedHeight={
-            item.id === selectedTextId ? onMeasureSelectedHeight : undefined
-          }
-          onRequestExpandSheet={onRequestExpandSheet}
-        />
-      ))}
+      {texts.map((item) => {
+        const isMultiSelected = Boolean(multiSelectedTextIds?.has(item.id));
+        const isSelected = item.id === selectedTextId || isMultiSelected;
+        const offsetX =
+          isMultiSelected && groupDragOffset
+            ? groupDragOffset.dx
+            : singleDragOffset && singleDragOffset.id === item.id
+            ? singleDragOffset.dx
+            : 0;
+        const offsetY =
+          isMultiSelected && groupDragOffset
+            ? groupDragOffset.dy
+            : singleDragOffset && singleDragOffset.id === item.id
+            ? singleDragOffset.dy
+            : 0;
+
+        return (
+          <BoardTextTile
+            key={item.id}
+            item={item}
+            isSelected={isSelected}
+            isEditing={item.id === editingTextId}
+            interactive={interactive}
+            strokeHoverCursor={strokeHoverCursor}
+            dragOffsetX={offsetX}
+            dragOffsetY={offsetY}
+            onPointerDown={onTextPointerDown}
+            onDoubleClick={onTextDoubleClick}
+            onDraftChange={onTextDraftChange}
+            onCommitContent={onCommitContent}
+            onMeasureSelectedHeight={
+              item.id === selectedTextId ? onMeasureSelectedHeight : undefined
+            }
+            onMeasureTextHeight={onMeasureTextHeight}
+            onRequestExpandSheet={onRequestExpandSheet}
+          />
+        );
+      })}
     </div>
   );
-};
+});
+
+BoardTextsLayer.displayName = 'BoardTextsLayer';
 
 /* ───────────────────────── Active Text Selection Outline & Width Handles ───────────────────────── */
 
@@ -765,8 +893,9 @@ export const BoardTextSelectionOverlay: React.FC<{
     side: TextResizeSide
   ) => void;
   onToggleEdit: (item: TextItem) => void;
+  onDuplicate: (textId: string) => void;
   onDelete: (textId: string) => void;
-}> = ({
+}> = React.memo(({
   item,
   measuredHeight,
   isEditing,
@@ -774,12 +903,13 @@ export const BoardTextSelectionOverlay: React.FC<{
   sheetWidth,
   onStartResizeWidth,
   onToggleEdit,
+  onDuplicate,
   onDelete,
 }) => {
   const height = Math.max(36, measuredHeight);
   const showActionsBelow = item.y < 48;
 
-  const halfBar = Math.min(115, Math.max(0, sheetWidth / 2 - 8));
+  const halfBar = Math.min(172, Math.max(0, sheetWidth / 2 - 8));
   const anchorX = Math.max(halfBar, Math.min(sheetWidth - halfBar, item.x + item.width / 2));
   const offsetX = anchorX - (item.x + item.width / 2);
 
@@ -869,6 +999,17 @@ export const BoardTextSelectionOverlay: React.FC<{
 
           <button
             type="button"
+            onClick={() => onDuplicate(item.id)}
+            title="Дублировать текстовый блок"
+            aria-label="Дублировать текстовый блок"
+            className="h-6 px-2 rounded-md inline-flex items-center gap-1 text-xs font-medium text-zinc-700 hover:text-zinc-950 hover:bg-zinc-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Copy className="w-3.5 h-3.5" />
+            <span>Дублировать</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => onDelete(item.id)}
             title="Удалить текстовый блок (Delete)"
             aria-label="Удалить текстовый блок"
@@ -881,7 +1022,9 @@ export const BoardTextSelectionOverlay: React.FC<{
       </div>
     </div>
   );
-};
+});
+
+BoardTextSelectionOverlay.displayName = 'BoardTextSelectionOverlay';
 
 /* ───────────────────────── Floating Text Formatting Bar ───────────────────────── */
 
@@ -889,13 +1032,15 @@ interface TextControlsBarProps {
   style: TextStyle;
   hasSelection: boolean;
   onUpdateStyle: (patch: Partial<TextStyle>) => void;
+  onDuplicateSelected?: () => void;
   onDeleteSelected?: () => void;
 }
 
-export const TextControlsBar: React.FC<TextControlsBarProps> = ({
+export const TextControlsBar: React.FC<TextControlsBarProps> = React.memo(({
   style,
   hasSelection,
   onUpdateStyle,
+  onDuplicateSelected,
   onDeleteSelected,
 }) => {
   const [openPicker, setOpenPicker] = useState<'none' | 'color' | 'bg'>('none');
@@ -1337,21 +1482,36 @@ export const TextControlsBar: React.FC<TextControlsBarProps> = ({
           </div>
         </label>
 
-        {hasSelection && onDeleteSelected && (
+        {hasSelection && (onDuplicateSelected || onDeleteSelected) && (
           <>
             <div className="hidden sm:block w-px h-5 bg-zinc-200 shrink-0" aria-hidden="true" />
-            <button
-              type="button"
-              onClick={onDeleteSelected}
-              title="Удалить выделенный текст (Delete)"
-              aria-label="Удалить выделенный текст"
-              className="h-7 w-7 rounded-md inline-flex items-center justify-center text-zinc-500 hover:text-red-600 hover:bg-red-50 transition-colors shrink-0 cursor-pointer"
-            >
-              <Trash2 className="w-3.5 h-3.5" />
-            </button>
+            {onDuplicateSelected && (
+              <button
+                type="button"
+                onClick={onDuplicateSelected}
+                title="Дублировать выделенный текст"
+                aria-label="Дублировать выделенный текст"
+                className="h-7 w-7 rounded-md inline-flex items-center justify-center text-zinc-600 hover:text-zinc-950 hover:bg-zinc-100 transition-colors shrink-0 cursor-pointer"
+              >
+                <Copy className="w-3.5 h-3.5" />
+              </button>
+            )}
+            {onDeleteSelected && (
+              <button
+                type="button"
+                onClick={onDeleteSelected}
+                title="Удалить выделенный текст (Delete)"
+                aria-label="Удалить выделенный текст"
+                className="h-7 w-7 rounded-md inline-flex items-center justify-center text-zinc-500 hover:text-red-600 hover:bg-red-50 transition-colors shrink-0 cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+              </button>
+            )}
           </>
         )}
       </div>
     </div>
   );
-};
+});
+
+TextControlsBar.displayName = 'TextControlsBar';
