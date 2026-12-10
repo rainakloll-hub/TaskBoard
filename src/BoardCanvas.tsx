@@ -27,6 +27,7 @@ import {
   TextItem,
   useBoardTextInteraction,
 } from './BoardTexts';
+import { InlineFormatState } from './richTextEditor';
 import {
   applyStrokeTransformToContext,
   BoardStrokeLiveTransformLayer,
@@ -466,8 +467,14 @@ interface BoardCanvasProps {
   onCreateTextAtPoint: (point: { x: number; y: number }, sheetWidth: number) => void;
   onSelectText: (textId: string | null) => void;
   onStartEditText: (textId: string | null) => void;
-  onTextDraftChange: (textId: string, draftContent: string) => void;
-  onCommitTextContent: (textId: string, nextContent: string, exitEditing: boolean) => void;
+  onTextDraftChange: (textId: string, draftContent: string, draftRichHtml?: string) => void;
+  onCommitTextContent: (
+    textId: string,
+    nextContent: string,
+    exitEditing: boolean,
+    nextRichHtml?: string
+  ) => void;
+  onInlineFormatStateChange?: (state: InlineFormatState | null) => void;
   onCommitTextTransform: (
     textId: string,
     nextGeom: { x: number; y: number; width: number }
@@ -516,6 +523,7 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = React.memo(({
   onStartEditText,
   onTextDraftChange,
   onCommitTextContent,
+  onInlineFormatStateChange,
   onCommitTextTransform,
   onDeleteText,
   onDuplicateText,
@@ -1206,8 +1214,15 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = React.memo(({
         return;
       }
 
-      // Cursor mode: allow interacting inside active textarea when editing
-      if (editingTextId === item.id && (e.target as HTMLElement).tagName === 'TEXTAREA') {
+      const targetEl = e.target as HTMLElement | null;
+      // Cursor mode: allow interacting inside active rich text editor when editing
+      if (editingTextId === item.id && targetEl?.closest('[data-board-text-editor="true"]')) {
+        return;
+      }
+
+      // Allow Ctrl/Cmd+click on links in view mode without dragging
+      if (editingTextId !== item.id && (e.ctrlKey || e.metaKey) && targetEl?.closest('a[href]')) {
+        e.stopPropagation();
         return;
       }
 
@@ -1678,6 +1693,7 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = React.memo(({
         onTextDoubleClick={handleTextDoubleClick}
         onTextDraftChange={onTextDraftChange}
         onCommitContent={onCommitTextContent}
+        onInlineFormatStateChange={onInlineFormatStateChange}
         onMeasureSelectedHeight={setSelectedTextHeight}
         onMeasureTextHeight={handleMeasureTextHeight}
         onRequestExpandSheet={onRequestExpandSheet}

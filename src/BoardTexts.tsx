@@ -17,6 +17,22 @@ import {
   Type,
   Underline,
 } from 'lucide-react';
+import {
+  captureEditorSelection,
+  clearSavedEditorSelection,
+  InlineFormatState,
+  insertPastedContentAtSelection,
+  placeCaretAtEnd,
+  readEditorContent,
+  readInlineFormatState,
+} from './richTextEditor';
+import {
+  extractPlainTextFromHtml,
+  hasMeaningfulRichFormatting,
+  parseClipboardForRichText,
+  plainTextToEditableHtml,
+  sanitizeRichHtml,
+} from './richTextPaste';
 
 /* ───────────────────────── Text Types & Defaults ───────────────────────── */
 
@@ -40,6 +56,7 @@ export interface TextStyle {
 export interface TextItem extends TextStyle {
   id: string;
   content: string;
+  richHtml?: string;
   x: number;
   y: number;
   width: number;
@@ -186,9 +203,21 @@ export const normalizeTextItem = (raw: unknown): TextItem | null => {
       ? t.groupId.trim()
       : undefined;
 
+  let richHtml: string | undefined;
+  if (typeof t.richHtml === 'string' && t.richHtml.trim()) {
+    const sanitized = sanitizeRichHtml(t.richHtml, { preserveInlineColor: true });
+    if (sanitized && hasMeaningfulRichFormatting(sanitized)) {
+      richHtml = sanitized;
+    }
+  }
+
+  const rawContent = typeof t.content === 'string' ? t.content : '';
+  const content = rawContent || (richHtml ? extractPlainTextFromHtml(richHtml) : '');
+
   return {
     id: typeof t.id === 'string' && t.id.trim() ? t.id : createTextId(),
-    content: typeof t.content === 'string' ? t.content : '',
+    content,
+    ...(richHtml ? { richHtml } : {}),
     x,
     y,
     width,
@@ -468,8 +497,14 @@ export const useBoardTextInteraction = ({
       if (e.pointerType === 'mouse' && e.button !== 0) return;
 
       e.stopPropagation();
-      // Do not intercept drag when user is directly editing inside the textarea
-      if (editingTextId === item.id && (e.target as HTMLElement).tagName === 'TEXTAREA') {
+      const targetEl = e.target as HTMLElement | null;
+      // Do not intercept drag when user is directly editing inside the rich editor
+      if (editingTextId === item.id && targetEl?.closest('[data-board-text-editor="true"]')) {
+        return;
+      }
+
+      // Allow Ctrl/Cmd+click on links in view mode to open without starting a block drag
+      if (editingTextId !== item.id && (e.ctrlKey || e.metaKey) && targetEl?.closest('a[href]')) {
         return;
       }
 
@@ -582,8 +617,14 @@ interface BoardTextTileProps {
   dragOffsetY?: number;
   onPointerDown: (e: React.PointerEvent<HTMLDivElement>, item: TextItem) => void;
   onDoubleClick: (item: TextItem) => void;
-  onDraftChange: (textId: string, draftContent: string) => void;
-  onCommitContent: (textId: string, nextContent: string, exitEditing: boolean) => void;
+  onDraftChange: (textId: string, draftContent: string, draftRichHtml?: string) => void;
+  onCommitContent: (
+    textId: string,
+    nextContent: string,
+    exitEditing: boolean,
+    nextRichHtml?: string
+  ) => void;
+  onInlineFormatStateChange?: (state: InlineFormatState | null) => void;
   onMeasureSelectedHeight?: (height: number) => void;
   onMeasureTextHeight?: (textId: string, height: number) => void;
   onRequestExpandSheet?: (minHeight: number) => void;
@@ -602,44 +643,103 @@ const BoardTextTile: React.FC<BoardTextTileProps> = React.memo(
     onDoubleClick,
     onDraftChange,
     onCommitContent,
+    onInlineFormatStateChange,
     onMeasureSelectedHeight,
     onMeasureTextHeight,
     onRequestExpandSheet,
   }) => {
     const containerRef = useRef<HTMLDivElement | null>(null);
-    const textareaRef = useRef<HTMLTextAreaElement | null>(null);
-    const [draftContent, setDraftContent] = useState(item.content);
-    const draftContentRef = useRef(draftContent);
-    draftContentRef.current = draftContent;
+    const editorRef = useRef<HTMLDivElement | null>(null);
+    const draftRef = useRef<{ content: string; richHtml?: string }>({
+      content: item.content,
+      richHtml: item.richHtml,
+    });
+    const [isDraftEmpty, setIsDraftEmpty] = useState(
+      () => item.content.trim().length === 0 && !item.richHtml
+    );
     const itemRef = useRef(item);
     itemRef.current = item;
-    const wasEditingRef = useRef(isEditing);
+    const linkDownPosRef = useRef<{ x: number; y: number } | null>(null);
 
-    // Sync local draft and notify parent ref whenever entering edit mode
-    useEffect(() => {
-      if (!wasEditingRef.current && isEditing) {
-        draftContentRef.current = itemRef.current.content;
-        setDraftContent(itemRef.current.content);
-        onDraftChange(itemRef.current.id, itemRef.current.content);
-      }
-      wasEditingRef.current = isEditing;
-    }, [isEditing, onDraftChange]);
+    const safeViewHtml = useMemo(
+      () =>
+        item.richHtml ? sanitizeRichHtml(item.richHtml, { preserveInlineColor: true }) : '',
+      [item.richHtml]
+    );
 
-    // Sync local draft when item.content changes externally (e.g. Undo/Redo)
-    useEffect(() => {
-      draftContentRef.current = item.content;
-      setDraftContent(item.content);
-    }, [item.content]);
-
-    // Auto-focus textarea when entering edit mode
+    // Initialize contentEditable DOM and focus whenever entering edit mode
     useLayoutEffect(() => {
+      if (!isEditing) {
+        clearSavedEditorSelection(itemRef.current.id);
+        onInlineFormatStateChange?.(null);
+        return;
+      }
+      const editor = editorRef.current;
+      if (!editor) return;
+
+      const cur = itemRef.current;
+      draftRef.current = { content: cur.content, richHtml: cur.richHtml };
+      setIsDraftEmpty(cur.content.trim().length === 0 && !cur.richHtml);
+      onDraftChange(cur.id, cur.content, cur.richHtml);
+
+      editor.innerHTML = cur.richHtml
+        ? sanitizeRichHtml(cur.richHtml, { preserveInlineColor: true })
+        : plainTextToEditableHtml(cur.content);
+
+      editor.focus({ preventScroll: true });
+      placeCaretAtEnd(editor);
+      onInlineFormatStateChange?.(readInlineFormatState(editor));
+    }, [isEditing, onDraftChange, onInlineFormatStateChange]);
+
+    // Sync local draft when item content changes externally (e.g. Undo/Redo)
+    useEffect(() => {
+      const prev = draftRef.current;
+      const sameContent = prev.content === item.content;
+      const sameRich = (prev.richHtml ?? '') === (item.richHtml ?? '');
+      if (sameContent && sameRich) return;
+
+      draftRef.current = { content: item.content, richHtml: item.richHtml };
+      setIsDraftEmpty(item.content.trim().length === 0 && !item.richHtml);
+
+      if (isEditing && editorRef.current) {
+        const domSnap = readEditorContent(editorRef.current);
+        if (
+          domSnap.content === item.content &&
+          (domSnap.richHtml ?? '') === (item.richHtml ?? '')
+        ) {
+          draftRef.current = domSnap;
+          return;
+        }
+        editorRef.current.innerHTML = item.richHtml
+          ? sanitizeRichHtml(item.richHtml, { preserveInlineColor: true })
+          : plainTextToEditableHtml(item.content);
+        placeCaretAtEnd(editorRef.current);
+      }
+    }, [isEditing, item.content, item.richHtml]);
+
+    // Track text selection inside active contentEditable so toolbar buttons can target fragments
+    useEffect(() => {
       if (!isEditing) return;
-      const ta = textareaRef.current;
-      if (!ta) return;
-      ta.focus({ preventScroll: true });
-      const len = ta.value.length;
-      ta.setSelectionRange(len, len);
-    }, [isEditing]);
+
+      const handleSelectionChange = () => {
+        const editor = editorRef.current;
+        if (!editor) return;
+        const range = captureEditorSelection(itemRef.current.id, editor);
+        if (range) {
+          onInlineFormatStateChange?.(readInlineFormatState(editor));
+        } else {
+          const activeEl = document.activeElement as HTMLElement | null;
+          if (!activeEl?.closest('[data-text-toolbar="true"]')) {
+            onInlineFormatStateChange?.(null);
+          }
+        }
+      };
+
+      document.addEventListener('selectionchange', handleSelectionChange);
+      return () => {
+        document.removeEventListener('selectionchange', handleSelectionChange);
+      };
+    }, [isEditing, onInlineFormatStateChange]);
 
     // Observe exact rendered height so single & multi selection frames and marquee hit-testing match DOM height
     useLayoutEffect(() => {
@@ -663,14 +763,27 @@ const BoardTextTile: React.FC<BoardTextTileProps> = React.memo(
       return () => observer.disconnect();
     }, [
       isSelected,
+      isEditing,
       item.width,
       item.fontSize,
       item.lineHeight,
-      draftContent,
+      item.content,
+      item.richHtml,
       onMeasureSelectedHeight,
       onMeasureTextHeight,
       onRequestExpandSheet,
     ]);
+
+    const syncFromEditorDom = useCallback(() => {
+      const editor = editorRef.current;
+      if (!editor) return draftRef.current;
+      const snap = readEditorContent(editor);
+      draftRef.current = snap;
+      const nextEmpty = snap.content.trim().length === 0 && !snap.richHtml;
+      setIsDraftEmpty((prev) => (prev === nextEmpty ? prev : nextEmpty));
+      onDraftChange(itemRef.current.id, snap.content, snap.richHtml);
+      return snap;
+    }, [onDraftChange]);
 
     const typographyStyle: React.CSSProperties = {
       fontFamily: getFontFamilyCss(item.fontFamily),
@@ -686,7 +799,7 @@ const BoardTextTile: React.FC<BoardTextTileProps> = React.memo(
     };
 
     const hasBackground = item.backgroundColor !== 'transparent';
-    const isEmpty = (isEditing ? draftContent : item.content).trim().length === 0;
+    const isEmpty = isEditing ? isDraftEmpty : item.content.trim().length === 0 && !safeViewHtml;
     const hasOffset = dragOffsetX !== 0 || dragOffsetY !== 0;
 
     return (
@@ -695,7 +808,29 @@ const BoardTextTile: React.FC<BoardTextTileProps> = React.memo(
         data-board-text-id={item.id}
         onPointerDown={(e) => {
           if (!interactive) return;
+          if (!isEditing) {
+            const anchor = (e.target as HTMLElement | null)?.closest('a[href]');
+            linkDownPosRef.current = anchor ? { x: e.clientX, y: e.clientY } : null;
+          }
           onPointerDown(e, item);
+        }}
+        onClick={(e) => {
+          if (isEditing) return;
+          const anchor = (e.target as HTMLElement | null)?.closest('a[href]');
+          if (!anchor) return;
+          const down = linkDownPosRef.current;
+          linkDownPosRef.current = null;
+          if (down && !(e.ctrlKey || e.metaKey)) {
+            const moved = Math.hypot(e.clientX - down.x, e.clientY - down.y);
+            if (moved >= 4) {
+              e.preventDefault();
+              return;
+            }
+          }
+          e.stopPropagation();
+        }}
+        onDragStart={(e) => {
+          if (!isEditing) e.preventDefault();
         }}
         onDoubleClick={(e) => {
           if (!interactive) return;
@@ -727,62 +862,108 @@ const BoardTextTile: React.FC<BoardTextTileProps> = React.memo(
         }`}
       >
         {isEditing ? (
-          <div className="grid">
+          <div className="relative">
+            {isDraftEmpty && (
+              <div
+                aria-hidden="true"
+                style={typographyStyle}
+                className="pointer-events-none select-none absolute inset-0 px-3 py-2 text-zinc-400/75"
+              >
+                Введите текст…
+              </div>
+            )}
             <div
-              aria-hidden="true"
-              style={typographyStyle}
-              className="col-start-1 row-start-1 invisible whitespace-pre-wrap px-3 py-2 min-h-[1.5em]"
-            >
-              {(draftContent.length > 0 ? draftContent : ' ') +
-                (draftContent.endsWith('\n') ? ' ' : '')}
-            </div>
-            <textarea
-              ref={textareaRef}
+              ref={editorRef}
+              contentEditable
+              suppressContentEditableWarning
+              role="textbox"
+              aria-multiline="true"
               aria-label="Редактирование текста на доске"
-              placeholder="Введите текст…"
-              value={draftContent}
-              onChange={(e) => {
-                const nextValue = e.target.value;
-                draftContentRef.current = nextValue;
-                onDraftChange(item.id, nextValue);
-                setDraftContent(nextValue);
-              }}
+              data-board-text-editor="true"
+              data-board-text-editor-id={item.id}
               onPointerDown={(e) => e.stopPropagation()}
+              onInput={() => {
+                syncFromEditorDom();
+              }}
+              onPaste={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                const editor = editorRef.current;
+                if (!editor) return;
+                const parsed = parseClipboardForRichText(e.clipboardData);
+                if (!parsed) return;
+                const snap = insertPastedContentAtSelection(editor, parsed);
+                draftRef.current = snap;
+                const nextEmpty = snap.content.trim().length === 0 && !snap.richHtml;
+                setIsDraftEmpty((prev) => (prev === nextEmpty ? prev : nextEmpty));
+                onDraftChange(itemRef.current.id, snap.content, snap.richHtml);
+                onInlineFormatStateChange?.(readInlineFormatState(editor));
+              }}
+              onDrop={(e) => {
+                e.preventDefault();
+                const editor = editorRef.current;
+                if (!editor) return;
+                const parsed = parseClipboardForRichText(e.dataTransfer);
+                if (!parsed) return;
+                const snap = insertPastedContentAtSelection(editor, parsed);
+                draftRef.current = snap;
+                const nextEmpty = snap.content.trim().length === 0 && !snap.richHtml;
+                setIsDraftEmpty((prev) => (prev === nextEmpty ? prev : nextEmpty));
+                onDraftChange(itemRef.current.id, snap.content, snap.richHtml);
+              }}
               onKeyDown={(e) => {
                 if (e.key === 'Escape') {
                   e.preventDefault();
                   e.stopPropagation();
-                  onCommitContent(itemRef.current.id, draftContentRef.current, true);
+                  const snap = syncFromEditorDom();
+                  onCommitContent(itemRef.current.id, snap.content, true, snap.richHtml);
                 } else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
                   e.preventDefault();
                   e.stopPropagation();
-                  onCommitContent(itemRef.current.id, draftContentRef.current, true);
+                  const snap = syncFromEditorDom();
+                  onCommitContent(itemRef.current.id, snap.content, true, snap.richHtml);
                 }
               }}
+              onKeyUp={() => {
+                const editor = editorRef.current;
+                if (!editor) return;
+                captureEditorSelection(itemRef.current.id, editor);
+                onInlineFormatStateChange?.(readInlineFormatState(editor));
+              }}
               onBlur={(e) => {
+                const snap = syncFromEditorDom();
                 const nextFocused = e.relatedTarget as HTMLElement | null;
                 if (nextFocused && nextFocused.closest('[data-text-toolbar="true"]')) {
                   // Persist typed text while keeping block selected/editing when interacting with formatting controls
-                  if (draftContentRef.current !== itemRef.current.content) {
-                    onCommitContent(itemRef.current.id, draftContentRef.current, false);
+                  const cur = itemRef.current;
+                  if (
+                    snap.content !== cur.content ||
+                    (snap.richHtml ?? '') !== (cur.richHtml ?? '')
+                  ) {
+                    onCommitContent(cur.id, snap.content, false, snap.richHtml);
                   }
                   return;
                 }
-                onCommitContent(itemRef.current.id, draftContentRef.current, true);
+                onCommitContent(itemRef.current.id, snap.content, true, snap.richHtml);
               }}
               style={typographyStyle}
-              className="col-start-1 row-start-1 w-full h-full resize-none overflow-hidden bg-transparent border-0 outline-none px-3 py-2 whitespace-pre-wrap placeholder:text-zinc-400/75"
+              className="board-rich-text w-full bg-transparent border-0 outline-none px-3 py-2 min-h-[1.5em] whitespace-pre-wrap"
             />
           </div>
         ) : (
           <div
             style={typographyStyle}
-            className="px-3 py-2 whitespace-pre-wrap min-h-[1.5em]"
+            className="px-3 py-2 min-h-[1.5em]"
           >
             {isEmpty ? (
               <span className="opacity-40 select-none">Двойной клик для ввода…</span>
+            ) : safeViewHtml ? (
+              <div
+                className="board-rich-text"
+                dangerouslySetInnerHTML={{ __html: safeViewHtml }}
+              />
             ) : (
-              item.content
+              <div className="whitespace-pre-wrap">{item.content}</div>
             )}
           </div>
         )}
@@ -806,8 +987,14 @@ export const BoardTextsLayer: React.FC<{
   strokeHoverCursor?: 'move' | 'pointer' | null;
   onTextPointerDown: (e: React.PointerEvent<HTMLDivElement>, item: TextItem) => void;
   onTextDoubleClick: (item: TextItem) => void;
-  onTextDraftChange: (textId: string, draftContent: string) => void;
-  onCommitContent: (textId: string, nextContent: string, exitEditing: boolean) => void;
+  onTextDraftChange: (textId: string, draftContent: string, draftRichHtml?: string) => void;
+  onCommitContent: (
+    textId: string,
+    nextContent: string,
+    exitEditing: boolean,
+    nextRichHtml?: string
+  ) => void;
+  onInlineFormatStateChange?: (state: InlineFormatState | null) => void;
   onMeasureSelectedHeight: (height: number) => void;
   onMeasureTextHeight?: (textId: string, height: number) => void;
   onRequestExpandSheet?: (minHeight: number) => void;
@@ -824,6 +1011,7 @@ export const BoardTextsLayer: React.FC<{
   onTextDoubleClick,
   onTextDraftChange,
   onCommitContent,
+  onInlineFormatStateChange,
   onMeasureSelectedHeight,
   onMeasureTextHeight,
   onRequestExpandSheet,
@@ -865,6 +1053,9 @@ export const BoardTextsLayer: React.FC<{
             onDoubleClick={onTextDoubleClick}
             onDraftChange={onTextDraftChange}
             onCommitContent={onCommitContent}
+            onInlineFormatStateChange={
+              item.id === editingTextId ? onInlineFormatStateChange : undefined
+            }
             onMeasureSelectedHeight={
               item.id === selectedTextId ? onMeasureSelectedHeight : undefined
             }

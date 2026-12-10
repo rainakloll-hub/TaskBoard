@@ -91,6 +91,7 @@ const deepCloneImage = (image: ImageItem): ImageItem => ({
 const deepCloneText = (text: TextItem): TextItem => ({
   id: text.id,
   content: text.content,
+  ...(text.richHtml ? { richHtml: text.richHtml } : {}),
   x: text.x,
   y: text.y,
   width: text.width,
@@ -108,8 +109,14 @@ const deepCloneText = (text: TextItem): TextItem => ({
 });
 
 const estimateTextBlockHeight = (item: TextItem): number => {
-  const lines = Math.max(1, (item.content || '').split('\n').length);
-  return Math.max(36, Math.round(lines * item.fontSize * item.lineHeight + 16));
+  const rawLines = (item.content || '').split('\n');
+  const approxCharsPerLine = Math.max(8, Math.floor((item.width - 24) / Math.max(6, item.fontSize * 0.56)));
+  let visualLines = 0;
+  for (let i = 0; i < rawLines.length; i += 1) {
+    visualLines += Math.max(1, Math.ceil(rawLines[i].length / approxCharsPerLine));
+  }
+  const richPadding = item.richHtml ? Math.round(item.fontSize * 1.4) : 0;
+  return Math.max(36, Math.round(Math.max(1, visualLines) * item.fontSize * item.lineHeight + 16 + richPadding));
 };
 
 const computePayloadUnionBounds = (
@@ -234,6 +241,16 @@ export const getBoardClipboardPlainTextFallback = (
     return nonEmptyTexts.join('\n\n');
   }
   return '';
+};
+
+export const getBoardClipboardHtmlFallback = (
+  payload: Pick<BoardClipboardPayload, 'texts'>
+): string => {
+  const richBlocks = payload.texts
+    .map((t) => t.richHtml?.trim() ?? '')
+    .filter((html) => html.length > 0);
+  if (richBlocks.length === 0) return '';
+  return richBlocks.join('<br>');
 };
 
 /**

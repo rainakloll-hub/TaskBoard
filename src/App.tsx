@@ -138,9 +138,20 @@ import {
   BoardClipboardPayload,
   createClipboardPayloadFromSelection,
   DUPLICATE_OFFSET_PX,
+  getBoardClipboardHtmlFallback,
   getBoardClipboardPlainTextFallback,
   instantiateClonedBoardObjects,
 } from './boardClipboard';
+import {
+  applyInlineFormatToActiveEditor,
+  InlineFormatState,
+  isInlineApplicablePatch,
+} from './richTextEditor';
+import {
+  computePastedTextBlockWidth,
+  ParsedClipboardTextResult,
+  parseClipboardForRichText,
+} from './richTextPaste';
 
 export type { Board, BoardData, ImageItem, Project, StrokeItem, TextItem };
 
@@ -201,6 +212,7 @@ export default function App() {
   const [selectedTextId, setSelectedTextId] = useState<string | null>(null);
   const [multiSelection, setMultiSelection] = useState<BoardSelection>(EMPTY_BOARD_SELECTION);
   const [editingTextId, setEditingTextId] = useState<string | null>(null);
+  const [inlineFormatState, setInlineFormatState] = useState<InlineFormatState | null>(null);
   const [defaultTextStyle, setDefaultTextStyle] = useState<TextStyle>(DEFAULT_TEXT_STYLE);
   const [isDragOverSheet, setIsDragOverSheet] = useState(false);
 
@@ -281,7 +293,7 @@ export default function App() {
   editingBoardNameRef.current = editingBoardName;
   const defaultTextStyleRef = useRef<TextStyle>(defaultTextStyle);
   defaultTextStyleRef.current = defaultTextStyle;
-  const textDraftRef = useRef<{ textId: string; content: string } | null>(null);
+  const textDraftRef = useRef<{ textId: string; content: string; richHtml?: string } | null>(null);
   const pendingNewTextIdRef = useRef<string | null>(null);
   const strokeStyleSessionRef = useRef<{
     boardId: string;
@@ -1235,11 +1247,17 @@ export default function App() {
   const setEditingTextIdSync = useCallback((id: string | null) => {
     editingTextIdRef.current = id;
     setEditingTextId(id);
+    if (id === null) {
+      setInlineFormatState(null);
+    }
   }, []);
 
-  const handleTextDraftChange = useCallback((textId: string, draftContent: string) => {
-    textDraftRef.current = { textId, content: draftContent };
-  }, []);
+  const handleTextDraftChange = useCallback(
+    (textId: string, draftContent: string, draftRichHtml?: string) => {
+      textDraftRef.current = { textId, content: draftContent, richHtml: draftRichHtml };
+    },
+    []
+  );
 
   const findBoardOwningText = useCallback((textId: string) => {
     const currentWorkspace = workspaceRef.current;
@@ -1260,15 +1278,25 @@ export default function App() {
         exitEditing: boolean;
         pruneIfEmpty: boolean;
         deselectIfPruned?: boolean;
+        richHtml?: string;
       }
     ) => {
-      if (textDraftRef.current?.textId === textId) {
+      if (textDraftRef.current?.textId === textId && options.exitEditing) {
         textDraftRef.current = null;
       }
 
       const owner = findBoardOwningText(textId);
       const isPendingNew = pendingNewTextIdRef.current === textId;
-      const isEmpty = nextContent.trim().length === 0;
+      const nextRichHtml = options.richHtml && options.richHtml.trim() ? options.richHtml : undefined;
+      const isEmpty = nextContent.trim().length === 0 && !nextRichHtml;
+
+      const applyContentPatch = (t: TextItem): TextItem => {
+        if (nextRichHtml) {
+          return { ...t, content: nextContent, richHtml: nextRichHtml };
+        }
+        const { richHtml: _removed, ...rest } = t;
+        return { ...rest, content: nextContent };
+      };
 
       if (owner) {
         const { project, board, text } = owner;
@@ -1297,9 +1325,7 @@ export default function App() {
             const nextSnapshot: BoardSnapshot = {
               strokes: board.data.strokes,
               images: board.data.images,
-              texts: board.data.texts.map((t) =>
-                t.id === textId ? { ...t, content: nextContent } : t
-              ),
+              texts: board.data.texts.map((t) => (t.id === textId ? applyContentPatch(t) : t)),
             };
             const prevHistories = boardHistoriesRef.current;
             const currentEntry = prevHistories[board.id] ?? { past: [], future: [] };
@@ -1323,11 +1349,12 @@ export default function App() {
           if (options.deselectIfPruned && selectedTextIdRef.current === textId) {
             setSelectedTextIdSync(null);
           }
-        } else if (text.content !== nextContent) {
+        } else if (
+          text.content !== nextContent ||
+          (text.richHtml ?? '') !== (nextRichHtml ?? '')
+        ) {
           commitBoardMutation(project.id, board.id, (b) => ({
-            texts: b.data.texts.map((t) =>
-              t.id === textId ? { ...t, content: nextContent } : t
-            ),
+            texts: b.data.texts.map((t) => (t.id === textId ? applyContentPatch(t) : t)),
           }));
         }
       } else if (isPendingNew) {
@@ -1350,14 +1377,16 @@ export default function App() {
   const finalizeTextById = useCallback(
     (textId: string, options?: { deselectIfPruned?: boolean }) => {
       const owner = findBoardOwningText(textId);
-      const effectiveContent =
-        textDraftRef.current?.textId === textId
-          ? textDraftRef.current.content
-          : owner?.text.content ?? '';
+      const hasDraft = textDraftRef.current?.textId === textId;
+      const effectiveContent = hasDraft
+        ? textDraftRef.current!.content
+        : owner?.text.content ?? '';
+      const effectiveRichHtml = hasDraft ? textDraftRef.current!.richHtml : owner?.text.richHtml;
       commitTextContent(textId, effectiveContent, {
         exitEditing: true,
         pruneIfEmpty: true,
         deselectIfPruned: options?.deselectIfPruned ?? false,
+        richHtml: effectiveRichHtml,
       });
     },
     [commitTextContent, findBoardOwningText]
@@ -1388,13 +1417,18 @@ export default function App() {
       return;
     }
     const isPendingNew = pendingNewTextIdRef.current === draft.textId;
-    if (isPendingNew && draft.content.trim().length === 0) {
+    if (isPendingNew && draft.content.trim().length === 0 && !draft.richHtml) {
       return;
     }
-    if (isPendingNew || owner.text.content !== draft.content) {
+    if (
+      isPendingNew ||
+      owner.text.content !== draft.content ||
+      (owner.text.richHtml ?? '') !== (draft.richHtml ?? '')
+    ) {
       commitTextContent(draft.textId, draft.content, {
         exitEditing: false,
         pruneIfEmpty: false,
+        richHtml: draft.richHtml,
       });
     }
   }, [commitTextContent, findBoardOwningText]);
@@ -1459,7 +1493,11 @@ export default function App() {
           setEditingTextIdSync(null);
           return;
         }
-        textDraftRef.current = { textId, content: owner.text.content };
+        textDraftRef.current = {
+          textId,
+          content: owner.text.content,
+          richHtml: owner.text.richHtml,
+        };
         selectedStrokeIdRef.current = null;
         setSelectedStrokeId(null);
         selectedImageIdRef.current = null;
@@ -1761,17 +1799,22 @@ export default function App() {
 
       const isEditingThis = editingTextIdRef.current === textId;
       const isPendingThis = pendingNewTextIdRef.current === textId;
-      const draftForThis =
-        textDraftRef.current?.textId === textId ? textDraftRef.current.content : null;
+      const hasDraftForThis = textDraftRef.current?.textId === textId;
 
-      if (isEditingThis || isPendingThis || draftForThis !== null) {
-        const effectiveContent = draftForThis ?? owner.text.content;
-        if (isPendingThis && effectiveContent.trim().length === 0) {
+      if (isEditingThis || isPendingThis || hasDraftForThis) {
+        const effectiveContent = hasDraftForThis
+          ? textDraftRef.current!.content
+          : owner.text.content;
+        const effectiveRichHtml = hasDraftForThis
+          ? textDraftRef.current!.richHtml
+          : owner.text.richHtml;
+        if (isPendingThis && effectiveContent.trim().length === 0 && !effectiveRichHtml) {
           pendingNewTextIdRef.current = null;
         }
         commitTextContent(textId, effectiveContent, {
           exitEditing: true,
           pruneIfEmpty: false,
+          richHtml: effectiveRichHtml,
         });
       }
 
@@ -1891,14 +1934,76 @@ export default function App() {
   );
 
   const handleCommitTextContent = useCallback(
-    (textId: string, nextContent: string, exitEditing: boolean) => {
+    (textId: string, nextContent: string, exitEditing: boolean, nextRichHtml?: string) => {
       commitTextContent(textId, nextContent, {
         exitEditing,
         pruneIfEmpty: exitEditing,
         deselectIfPruned: exitEditing,
+        richHtml: nextRichHtml,
       });
     },
     [commitTextContent]
+  );
+
+  const handlePasteExternalTextToBoard = useCallback(
+    (parsed: ParsedClipboardTextResult) => {
+      const { project, board } = getActiveIds();
+      const scroller = scrollContainerRef.current;
+      const surface = scroller?.querySelector<HTMLElement>('[data-board-surface="true"]');
+      const sheetWidth = surface?.clientWidth || scroller?.clientWidth || 1000;
+      const style = defaultTextStyleRef.current;
+
+      const width = computePastedTextBlockWidth(parsed, sheetWidth);
+      const anchorX = sheetWidth / 2;
+      const anchorY = (scroller?.scrollTop ?? 0) + (scroller?.clientHeight ?? 700) / 2;
+
+      const approxCharsPerLine = Math.max(8, Math.floor((width - 24) / Math.max(6, style.fontSize * 0.56)));
+      const visualLines = parsed.plainText
+        .split('\n')
+        .reduce((acc, line) => acc + Math.max(1, Math.ceil(line.length / approxCharsPerLine)), 0);
+      const estHeight = Math.max(
+        48,
+        Math.round(visualLines * style.fontSize * style.lineHeight + (parsed.richHtml ? 48 : 20))
+      );
+
+      const x = Math.round(Math.max(16, Math.min(sheetWidth - width - 16, anchorX - width / 2)) * 10) / 10;
+      const y = Math.round(Math.max(24, anchorY - Math.min(estHeight / 2, 220)) * 10) / 10;
+
+      const newItem: TextItem = {
+        id: createId('txt'),
+        content: parsed.plainText,
+        ...(parsed.richHtml ? { richHtml: parsed.richHtml } : {}),
+        x,
+        y,
+        width,
+        ...style,
+      };
+
+      const mutated = commitBoardMutation(project.id, board.id, (b) => ({
+        texts: [...b.data.texts, newItem],
+        minSheetHeight: Math.ceil(y + estHeight + 180),
+      }));
+
+      if (mutated) {
+        if (activeToolRef.current === 'brush') {
+          setActiveTool('cursor');
+        }
+        selectedStrokeIdRef.current = null;
+        setSelectedStrokeId(null);
+        selectedImageIdRef.current = null;
+        setSelectedImageId(null);
+        setEditingTextIdSync(null);
+        setSelectedTextIdSync(newItem.id);
+        setMultiSelectionSync({ strokeIds: [], imageIds: [], textIds: [newItem.id] });
+      }
+    },
+    [
+      commitBoardMutation,
+      getActiveIds,
+      setEditingTextIdSync,
+      setMultiSelectionSync,
+      setSelectedTextIdSync,
+    ]
   );
 
   const handleCommitTextTransform = useCallback(
@@ -1907,12 +2012,15 @@ export default function App() {
       if (!initialOwner) return;
 
       const isPendingNew = pendingNewTextIdRef.current === textId;
-      const effectiveContent =
-        textDraftRef.current?.textId === textId
-          ? textDraftRef.current.content
-          : initialOwner.text.content;
+      const hasDraft = textDraftRef.current?.textId === textId;
+      const effectiveContent = hasDraft
+        ? textDraftRef.current!.content
+        : initialOwner.text.content;
+      const effectiveRichHtml = hasDraft
+        ? textDraftRef.current!.richHtml
+        : initialOwner.text.richHtml;
 
-      if (isPendingNew && effectiveContent.trim().length === 0) {
+      if (isPendingNew && effectiveContent.trim().length === 0 && !effectiveRichHtml) {
         const { project, board, text } = initialOwner;
         if (
           text.x === nextGeom.x &&
@@ -1936,10 +2044,15 @@ export default function App() {
         return;
       }
 
-      if (isPendingNew || initialOwner.text.content !== effectiveContent) {
+      if (
+        isPendingNew ||
+        initialOwner.text.content !== effectiveContent ||
+        (initialOwner.text.richHtml ?? '') !== (effectiveRichHtml ?? '')
+      ) {
         commitTextContent(textId, effectiveContent, {
           exitEditing: false,
           pruneIfEmpty: false,
+          richHtml: effectiveRichHtml,
         });
       }
 
@@ -1968,6 +2081,32 @@ export default function App() {
 
   const handleUpdateTextStyle = useCallback(
     (patch: Partial<TextStyle>) => {
+      // If editing a text block and a text fragment is selected, apply B/I/U/S or color inline
+      const activeEditId = editingTextIdRef.current;
+      if (activeEditId && isInlineApplicablePatch(patch as Record<string, unknown>)) {
+        const inlineResult = applyInlineFormatToActiveEditor(activeEditId, {
+          bold: patch.bold,
+          italic: patch.italic,
+          underline: patch.underline,
+          strikethrough: patch.strikethrough,
+          color: patch.color,
+        });
+        if (inlineResult) {
+          textDraftRef.current = {
+            textId: activeEditId,
+            content: inlineResult.content,
+            richHtml: inlineResult.richHtml,
+          };
+          setInlineFormatState(inlineResult.inlineState);
+          commitTextContent(activeEditId, inlineResult.content, {
+            exitEditing: false,
+            pruneIfEmpty: false,
+            richHtml: inlineResult.richHtml,
+          });
+          return;
+        }
+      }
+
       setDefaultTextStyle((prev) => {
         const next = { ...prev, ...patch };
         defaultTextStyleRef.current = next;
@@ -1979,12 +2118,15 @@ export default function App() {
       if (!initialOwner) return;
 
       const isPendingNew = pendingNewTextIdRef.current === targetId;
-      const effectiveContent =
-        textDraftRef.current?.textId === targetId
-          ? textDraftRef.current.content
-          : initialOwner.text.content;
+      const hasDraft = textDraftRef.current?.textId === targetId;
+      const effectiveContent = hasDraft
+        ? textDraftRef.current!.content
+        : initialOwner.text.content;
+      const effectiveRichHtml = hasDraft
+        ? textDraftRef.current!.richHtml
+        : initialOwner.text.richHtml;
 
-      if (isPendingNew && effectiveContent.trim().length === 0) {
+      if (isPendingNew && effectiveContent.trim().length === 0 && !effectiveRichHtml) {
         const { project, board, text } = initialOwner;
         const changed = (Object.keys(patch) as Array<keyof TextStyle>).some(
           (key) => text[key] !== patch[key]
@@ -2000,10 +2142,15 @@ export default function App() {
         return;
       }
 
-      if (isPendingNew || initialOwner.text.content !== effectiveContent) {
+      if (
+        isPendingNew ||
+        initialOwner.text.content !== effectiveContent ||
+        (initialOwner.text.richHtml ?? '') !== (effectiveRichHtml ?? '')
+      ) {
         commitTextContent(targetId, effectiveContent, {
           exitEditing: false,
           pruneIfEmpty: false,
+          richHtml: effectiveRichHtml,
         });
       }
 
@@ -2597,6 +2744,10 @@ export default function App() {
       event.preventDefault();
       event.clipboardData.setData(BOARD_CLIPBOARD_MIME, payload.token);
       event.clipboardData.setData('text/plain', getBoardClipboardPlainTextFallback(payload));
+      const htmlFallback = getBoardClipboardHtmlFallback(payload);
+      if (htmlFallback) {
+        event.clipboardData.setData('text/html', htmlFallback);
+      }
       payload.clipboardSynced = true;
     };
 
@@ -2614,6 +2765,33 @@ export default function App() {
         boardClipboardRef.current = null;
         event.preventDefault();
         void handleInsertImageFiles(files);
+        return;
+      }
+
+      if (activeToolRef.current === 'cursor' && matchesBoardClipboard) {
+        event.preventDefault();
+        handlePasteBoardClipboard();
+        return;
+      }
+
+      const parsedText = parseClipboardForRichText(event.clipboardData);
+      if (parsedText) {
+        const rawHtml = (event.clipboardData?.getData('text/html') ?? '').trim();
+        const isPlainFallbackOfBoardClipboard =
+          Boolean(currentBoardClipboard) &&
+          !clipboardMarker &&
+          !rawHtml &&
+          parsedText.plainText === getBoardClipboardPlainTextFallback(currentBoardClipboard!);
+
+        if (activeToolRef.current === 'cursor' && isPlainFallbackOfBoardClipboard) {
+          event.preventDefault();
+          handlePasteBoardClipboard();
+          return;
+        }
+
+        boardClipboardRef.current = null;
+        event.preventDefault();
+        handlePasteExternalTextToBoard(parsedText);
         return;
       }
 
@@ -2653,6 +2831,7 @@ export default function App() {
     handleInsertImageFiles,
     handleManualSaveProject,
     handlePasteBoardClipboard,
+    handlePasteExternalTextToBoard,
     handleRedo,
     handleSelectImage,
     handleSelectStroke,
@@ -3525,11 +3704,20 @@ export default function App() {
     [activeBoard.data.texts, selectedTextId]
   );
 
-  const activeTextControlStyle = useMemo(
-    () =>
-      selectedTextItemForBar ? extractTextStyle(selectedTextItemForBar) : defaultTextStyle,
-    [defaultTextStyle, selectedTextItemForBar]
-  );
+  const activeTextControlStyle = useMemo(() => {
+    const base = selectedTextItemForBar ? extractTextStyle(selectedTextItemForBar) : defaultTextStyle;
+    if (editingTextId !== null && inlineFormatState?.hasNonEmptySelection) {
+      return {
+        ...base,
+        bold: inlineFormatState.bold,
+        italic: inlineFormatState.italic,
+        underline: inlineFormatState.underline,
+        strikethrough: inlineFormatState.strikethrough,
+        color: inlineFormatState.color ?? base.color,
+      };
+    }
+    return base;
+  }, [defaultTextStyle, editingTextId, inlineFormatState, selectedTextItemForBar]);
 
   const handleDuplicateSelectedTextFromBar = useCallback(() => {
     const id = selectedTextIdRef.current;
@@ -4251,6 +4439,7 @@ export default function App() {
               onStartEditText={handleStartEditText}
               onTextDraftChange={handleTextDraftChange}
               onCommitTextContent={handleCommitTextContent}
+              onInlineFormatStateChange={setInlineFormatState}
               onCommitTextTransform={handleCommitTextTransform}
               onDeleteText={handleDeleteText}
               onDuplicateText={handleDuplicateText}
