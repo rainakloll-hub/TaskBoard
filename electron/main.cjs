@@ -5,7 +5,7 @@ const fs = require('fs');
 const http = require('http');
 const path = require('path');
 const { pathToFileURL } = require('url');
-const { app, BrowserWindow, dialog, ipcMain, net, protocol, safeStorage, shell } = require('electron');
+const { app, BrowserWindow, clipboard, dialog, ipcMain, net, protocol, safeStorage, shell } = require('electron');
 const { setupAppUpdater } = require('./updater.cjs');
 const { setupGoogleSessionStore } = require('./googleSessionStore.cjs');
 
@@ -1074,6 +1074,34 @@ function registerIpcHandlers() {
       'Вход в Google отменён пользователем.'
     );
     return { ok: cancelled };
+  });
+
+  ipcMain.handle('list:read-clipboard', async (event) => {
+    if (!isTrustedIpcEvent(event)) {
+      return { ok: false };
+    }
+    try {
+      const text = clipboard.readText() || '';
+      const html = clipboard.readHTML() || '';
+      let imagePngBase64 = '';
+      if (!text.trim()) {
+        const img = clipboard.readImage();
+        if (img && !img.isEmpty()) {
+          const pngBuf = img.toPNG();
+          if (pngBuf && pngBuf.length > 0 && pngBuf.length <= 25 * 1024 * 1024) {
+            imagePngBase64 = pngBuf.toString('base64');
+          }
+        }
+      }
+      return {
+        ok: true,
+        text,
+        html,
+        imagePngBase64,
+      };
+    } catch {
+      return { ok: false };
+    }
   });
 }
 

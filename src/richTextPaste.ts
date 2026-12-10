@@ -233,21 +233,36 @@ const hasBlockChildren = (nodes: Node[]): boolean => {
   return false;
 };
 
-const sanitizeTableSection = (
+const MONOSPACE_FONT_RE =
+  /(?:^|[\s,'"])(?:monospace|ui-monospace|jetbrains\s*mono|fira\s*code|roboto\s*mono|source\s*code\s*pro|consolas|menlo|monaco|courier)/i;
+
+const collectTableCellsInto = (
   doc: Document,
-  sectionEl: Element,
-  tagName: 'thead' | 'tbody',
+  container: Element,
+  outRow: HTMLElement,
   options: SanitizeRichHtmlOptions
-): HTMLElement | null => {
-  const outSection = doc.createElement(tagName);
-  const rows = Array.from(sectionEl.children).filter(
-    (child) => child.tagName.toLowerCase() === 'tr'
-  );
-  for (const row of rows) {
-    const cleanRow = sanitizeTableRow(doc, row, options);
-    if (cleanRow) outSection.appendChild(cleanRow);
+): void => {
+  for (const child of Array.from(container.children)) {
+    const t = child.tagName.toLowerCase();
+    if (DROP_SUBTREE_TAGS.has(t)) continue;
+    if (t === 'th' || t === 'td') {
+      const cellTag = t === 'th' ? 'th' : 'td';
+      const outCell = doc.createElement(cellTag);
+      const colSpan = Number(child.getAttribute('colspan'));
+      if (Number.isInteger(colSpan) && colSpan > 1 && colSpan <= 20) {
+        outCell.setAttribute('colspan', String(colSpan));
+      }
+      const rowSpan = Number(child.getAttribute('rowspan'));
+      if (Number.isInteger(rowSpan) && rowSpan > 1 && rowSpan <= 20) {
+        outCell.setAttribute('rowspan', String(rowSpan));
+      }
+      const children = sanitizeChildren(doc, child, options, false);
+      for (const c of children) outCell.appendChild(c);
+      outRow.appendChild(outCell);
+    } else if (child.querySelector('th, td')) {
+      collectTableCellsInto(doc, child, outRow, options);
+    }
   }
-  return outSection.childNodes.length > 0 ? outSection : null;
 };
 
 const sanitizeTableRow = (
@@ -256,38 +271,49 @@ const sanitizeTableRow = (
   options: SanitizeRichHtmlOptions
 ): HTMLElement | null => {
   const outRow = doc.createElement('tr');
-  const cells = Array.from(rowEl.children).filter((child) => {
-    const t = child.tagName.toLowerCase();
-    return t === 'th' || t === 'td';
-  });
-  for (const cell of cells) {
-    const cellTag = cell.tagName.toLowerCase() === 'th' ? 'th' : 'td';
-    const outCell = doc.createElement(cellTag);
-    const colSpan = Number(cell.getAttribute('colspan'));
-    if (Number.isInteger(colSpan) && colSpan > 1 && colSpan <= 20) {
-      outCell.setAttribute('colspan', String(colSpan));
-    }
-    const rowSpan = Number(cell.getAttribute('rowspan'));
-    if (Number.isInteger(rowSpan) && rowSpan > 1 && rowSpan <= 20) {
-      outCell.setAttribute('rowspan', String(rowSpan));
-    }
-    const children = sanitizeChildren(doc, cell, options, false);
-    for (const c of children) outCell.appendChild(c);
-    outRow.appendChild(outCell);
-  }
+  collectTableCellsInto(doc, rowEl, outRow, options);
   return outRow.childNodes.length > 0 ? outRow : null;
 };
 
-const sanitizeTable = (
+const collectTableRowsInto = (
   doc: Document,
-  tableEl: Element,
+  container: Element,
+  outSection: HTMLElement,
+  options: SanitizeRichHtmlOptions
+): void => {
+  for (const child of Array.from(container.children)) {
+    const t = child.tagName.toLowerCase();
+    if (DROP_SUBTREE_TAGS.has(t)) continue;
+    if (t === 'tr') {
+      const cleanRow = sanitizeTableRow(doc, child, options);
+      if (cleanRow) outSection.appendChild(cleanRow);
+    } else if (child.querySelector('tr')) {
+      collectTableRowsInto(doc, child, outSection, options);
+    }
+  }
+};
+
+const sanitizeTableSection = (
+  doc: Document,
+  sectionEl: Element,
+  tagName: 'thead' | 'tbody',
   options: SanitizeRichHtmlOptions
 ): HTMLElement | null => {
-  const outTable = doc.createElement('table');
-  let looseBody: HTMLElement | null = null;
+  const outSection = doc.createElement(tagName);
+  collectTableRowsInto(doc, sectionEl, outSection, options);
+  return outSection.childNodes.length > 0 ? outSection : null;
+};
 
-  for (const child of Array.from(tableEl.children)) {
+const collectTableSectionsInto = (
+  doc: Document,
+  container: Element,
+  outTable: HTMLElement,
+  state: { looseBody: HTMLElement | null },
+  options: SanitizeRichHtmlOptions
+): void => {
+  for (const child of Array.from(container.children)) {
     const tag = child.tagName.toLowerCase();
+    if (DROP_SUBTREE_TAGS.has(tag)) continue;
     if (tag === 'thead') {
       const cleanHead = sanitizeTableSection(doc, child, 'thead', options);
       if (cleanHead) outTable.appendChild(cleanHead);
@@ -297,16 +323,93 @@ const sanitizeTable = (
     } else if (tag === 'tr') {
       const cleanRow = sanitizeTableRow(doc, child, options);
       if (cleanRow) {
-        if (!looseBody) {
-          looseBody = doc.createElement('tbody');
-          outTable.appendChild(looseBody);
+        if (!state.looseBody) {
+          state.looseBody = doc.createElement('tbody');
+          outTable.appendChild(state.looseBody);
         }
-        looseBody.appendChild(cleanRow);
+        state.looseBody.appendChild(cleanRow);
+      }
+    } else if (child.querySelector('thead, tbody, tfoot, tr')) {
+      collectTableSectionsInto(doc, child, outTable, state, options);
+    }
+  }
+};
+
+const sanitizeTable = (
+  doc: Document,
+  tableEl: Element,
+  options: SanitizeRichHtmlOptions
+): HTMLElement | null => {
+  const outTable = doc.createElement('table');
+  const state: { looseBody: HTMLElement | null } = { looseBody: null };
+  collectTableSectionsInto(doc, tableEl, outTable, state, options);
+  return outTable.childNodes.length > 0 ? outTable : null;
+};
+
+const appendListItemElement = (
+  doc: Document,
+  liEl: Element,
+  outList: HTMLElement,
+  options: SanitizeRichHtmlOptions
+): void => {
+  const li = doc.createElement('li');
+  const sanitized = sanitizeChildren(doc, liEl, options, false);
+  for (const n of sanitized) li.appendChild(n);
+  if (li.textContent?.trim() || li.querySelector('ul, ol, code, pre, hr')) {
+    outList.appendChild(li);
+  }
+};
+
+const appendNestedListToList = (
+  doc: Document,
+  nestedListEl: Element,
+  nestedTag: 'ul' | 'ol',
+  outList: HTMLElement,
+  options: SanitizeRichHtmlOptions
+): void => {
+  const nested = sanitizeList(doc, nestedListEl, nestedTag, options);
+  if (!nested) return;
+  const prevLi = outList.lastElementChild;
+  if (prevLi && prevLi.tagName.toLowerCase() === 'li') {
+    prevLi.appendChild(nested);
+  } else {
+    const wrapperLi = doc.createElement('li');
+    wrapperLi.appendChild(nested);
+    outList.appendChild(wrapperLi);
+  }
+};
+
+const collectListItemsInto = (
+  doc: Document,
+  container: Element,
+  outList: HTMLElement,
+  options: SanitizeRichHtmlOptions
+): void => {
+  for (const child of Array.from(container.childNodes)) {
+    if (child.nodeType !== Node.ELEMENT_NODE) continue;
+    const childEl = child as Element;
+    const childTag = childEl.tagName.toLowerCase();
+    if (DROP_SUBTREE_TAGS.has(childTag)) continue;
+
+    if (childTag === 'li') {
+      appendListItemElement(doc, childEl, outList, options);
+    } else if (childTag === 'ul' || childTag === 'ol') {
+      appendNestedListToList(doc, childEl, childTag, outList, options);
+    } else if (childEl.querySelector('li, ul, ol')) {
+      // Custom/wrapper elements (e.g. Angular <ms-cmark-node>, <div>, <span>) wrapping <li>
+      collectListItemsInto(doc, childEl, outList, options);
+    } else {
+      // Fallback for non-empty content placed directly inside a list without <li>
+      const fallbackNodes = sanitizeNode(doc, childEl, options, false);
+      if (fallbackNodes.length > 0) {
+        const li = doc.createElement('li');
+        for (const n of fallbackNodes) li.appendChild(n);
+        if (li.textContent?.trim() || li.querySelector('ul, ol, code, pre, hr')) {
+          outList.appendChild(li);
+        }
       }
     }
   }
-
-  return outTable.childNodes.length > 0 ? outTable : null;
 };
 
 const sanitizeList = (
@@ -316,33 +419,16 @@ const sanitizeList = (
   options: SanitizeRichHtmlOptions
 ): HTMLElement | null => {
   const outList = doc.createElement(listTag);
-  for (const child of Array.from(listEl.childNodes)) {
-    if (child.nodeType === Node.ELEMENT_NODE) {
-      const childEl = child as Element;
-      const childTag = childEl.tagName.toLowerCase();
-      if (childTag === 'li') {
-        const li = doc.createElement('li');
-        const sanitized = sanitizeChildren(doc, childEl, options, false);
-        for (const n of sanitized) li.appendChild(n);
-        if (li.textContent?.trim() || li.querySelector('ul, ol, code, pre, hr')) {
-          outList.appendChild(li);
-        }
-      } else if (childTag === 'ul' || childTag === 'ol') {
-        // Nested list directly inside ul/ol -> attach to previous li or wrap in li
-        const nested = sanitizeList(doc, childEl, childTag, options);
-        if (nested) {
-          const prevLi = outList.lastElementChild;
-          if (prevLi && prevLi.tagName.toLowerCase() === 'li') {
-            prevLi.appendChild(nested);
-          } else {
-            const wrapperLi = doc.createElement('li');
-            wrapperLi.appendChild(nested);
-            outList.appendChild(wrapperLi);
-          }
-        }
+  if (listTag === 'ol') {
+    const rawStart = listEl.getAttribute('start');
+    if (rawStart) {
+      const startNum = Number(rawStart);
+      if (Number.isInteger(startNum) && startNum > 1 && startNum <= 9999) {
+        outList.setAttribute('start', String(startNum));
       }
     }
   }
+  collectListItemsInto(doc, listEl, outList, options);
   return outList.childNodes.length > 0 ? outList : null;
 };
 
@@ -353,9 +439,15 @@ const sanitizeNode = (
   inPre: boolean
 ): Node[] => {
   if (node.nodeType === Node.TEXT_NODE) {
-    const text = node.textContent ?? '';
-    if (!text) return [];
-    return [doc.createTextNode(text)];
+    const rawText = node.textContent ?? '';
+    if (!rawText) return [];
+    if (inPre) {
+      return [doc.createTextNode(rawText)];
+    }
+    // Collapse raw HTML source indentation/newlines into single spaces while preserving \u00A0
+    const normalized = rawText.replace(/[\t\r\n]+/g, ' ').replace(/ {2,}/g, ' ');
+    if (!normalized) return [];
+    return [doc.createTextNode(normalized)];
   }
 
   if (node.nodeType !== Node.ELEMENT_NODE) {
@@ -402,6 +494,14 @@ const sanitizeNode = (
   if (tag === 'ul' || tag === 'ol') {
     const list = sanitizeList(doc, el, tag, options);
     return list ? [list] : [];
+  }
+
+  // Standalone <li> (e.g., partial list selection copied without outer <ul>/<ol>)
+  if (tag === 'li') {
+    const li = doc.createElement('li');
+    const children = sanitizeChildren(doc, el, options, false);
+    for (const c of children) li.appendChild(c);
+    return li.textContent?.trim() || li.querySelector('ul, ol, code, pre, hr') ? [li] : [];
   }
 
   if (tag === 'code' || tag === 'kbd' || tag === 'samp' || tag === 'tt') {
@@ -575,12 +675,34 @@ const sanitizeNode = (
     return [p];
   }
 
-  // Inline wrappers (span, font, mark, small, sub, sup, etc.): unwrap & apply semantic styles
+  // Inline wrappers (span, font, mark, small, sub, sup, custom tags, etc.): unwrap & apply semantic styles
   const children = sanitizeChildren(doc, el, options, false);
   if (children.length === 0) return [];
   if (hasBlockChildren(children)) {
     return children;
   }
+
+  const fontFamilyStyle = styles.get('font-family');
+  if (
+    tag === 'span' &&
+    fontFamilyStyle &&
+    MONOSPACE_FONT_RE.test(fontFamilyStyle) &&
+    !el.querySelector('code, pre')
+  ) {
+    const plain = (el.textContent ?? '').trim();
+    if (plain.length > 0 && plain.length <= 300 && !plain.includes('\n')) {
+      const code = doc.createElement('code');
+      code.textContent = el.textContent ?? plain;
+      return wrapWithInlineFormatting(doc, [code], {
+        bold: styleBold,
+        italic: styleItalic,
+        underline: styleUnderline,
+        strike: styleStrike,
+        color: preservedColor,
+      });
+    }
+  }
+
   return wrapWithInlineFormatting(doc, children, {
     bold: styleBold,
     italic: styleItalic,
@@ -590,19 +712,65 @@ const sanitizeNode = (
   });
 };
 
+const isBlockElementNode = (node: Node | undefined): boolean => {
+  if (!node || node.nodeType !== Node.ELEMENT_NODE) return false;
+  return BLOCK_TAGS.has((node as Element).tagName.toLowerCase());
+};
+
+const isWhitespaceOnlyTextNode = (node: Node): boolean =>
+  node.nodeType === Node.TEXT_NODE && !(node.textContent ?? '').trim();
+
 const sanitizeChildren = (
   doc: Document,
   parent: Node,
   options: SanitizeRichHtmlOptions,
   inPre: boolean
 ): Node[] => {
-  const result: Node[] = [];
+  const rawResult: Node[] = [];
   for (const child of Array.from(parent.childNodes)) {
     const clean = sanitizeNode(doc, child, options, inPre);
     for (const item of clean) {
-      result.push(item);
+      rawResult.push(item);
     }
   }
+
+  if (inPre) return rawResult;
+
+  // 1. Wrap consecutive loose <li> nodes (from partial list selection) into a <ul>
+  const grouped: Node[] = [];
+  let looseUl: HTMLElement | null = null;
+  for (let i = 0; i < rawResult.length; i += 1) {
+    const item = rawResult[i];
+    const isLi = item.nodeType === Node.ELEMENT_NODE && (item as Element).tagName.toLowerCase() === 'li';
+    if (isLi) {
+      if (!looseUl) {
+        looseUl = doc.createElement('ul');
+        grouped.push(looseUl);
+      }
+      looseUl.appendChild(item);
+    } else if (looseUl && isWhitespaceOnlyTextNode(item)) {
+      // Ignore whitespace between consecutive loose <li> elements
+      continue;
+    } else {
+      looseUl = null;
+      grouped.push(item);
+    }
+  }
+
+  // 2. Strip whitespace-only text nodes that sit directly adjacent to block elements
+  const result: Node[] = [];
+  for (let i = 0; i < grouped.length; i += 1) {
+    const curr = grouped[i];
+    if (isWhitespaceOnlyTextNode(curr)) {
+      const prev = result[result.length - 1];
+      const next = grouped[i + 1];
+      if (!prev || !next || isBlockElementNode(prev) || isBlockElementNode(next)) {
+        continue;
+      }
+    }
+    result.push(curr);
+  }
+
   return result;
 };
 
@@ -731,7 +899,9 @@ const appendPlainTextFromNode = (node: Node, out: string[]): void => {
       const siblings = Array.from(el.parentElement?.children ?? []).filter(
         (c) => c.tagName.toLowerCase() === 'li'
       );
-      const idx = siblings.indexOf(el) + 1;
+      const startAttr = Number(el.parentElement?.getAttribute('start'));
+      const base = Number.isInteger(startAttr) && startAttr > 1 ? startAttr : 1;
+      const idx = siblings.indexOf(el) + base;
       out.push(`${idx}. `);
     } else {
       out.push('• ');
@@ -876,7 +1046,9 @@ const splitTableRowCells = (line: string): string[] => {
   return trimmed.split('|').map((cell) => cell.trim());
 };
 
-const isListLine = (line: string): { indent: number; type: 'ul' | 'ol'; content: string } | null => {
+const isListLine = (
+  line: string
+): { indent: number; type: 'ul' | 'ol'; start?: number; content: string } | null => {
   const ulMatch = /^([ \t]*)[-*+]\s+(.*)$/.exec(line);
   if (ulMatch) {
     return {
@@ -885,12 +1057,14 @@ const isListLine = (line: string): { indent: number; type: 'ul' | 'ol'; content:
       content: ulMatch[2],
     };
   }
-  const olMatch = /^([ \t]*)\d+\.\s+(.*)$/.exec(line);
+  const olMatch = /^([ \t]*)(\d+)\.\s+(.*)$/.exec(line);
   if (olMatch) {
+    const num = Number(olMatch[2]);
     return {
       indent: olMatch[1].replace(/\t/g, '  ').length,
       type: 'ol',
-      content: olMatch[2],
+      start: Number.isInteger(num) && num > 1 && num <= 9999 ? num : undefined,
+      content: olMatch[3],
     };
   }
   return null;
@@ -978,15 +1152,19 @@ const parseMarkdownBlocks = (lines: string[]): string => {
       continue;
     }
 
-    // List (ul / ol with nested indent support)
+    // List (ul / ol with nested indent, loose blank lines, and continuation line support)
     const firstList = isListLine(line);
     if (firstList) {
       const stack: Array<{ type: 'ul' | 'ol'; indent: number }> = [];
       const listBuf: string[] = [];
 
-      const openList = (type: 'ul' | 'ol', indent: number) => {
+      const openList = (type: 'ul' | 'ol', indent: number, start?: number) => {
         stack.push({ type, indent });
-        listBuf.push(`<${type}>`);
+        if (type === 'ol' && start && start > 1) {
+          listBuf.push(`<ol start="${start}">`);
+        } else {
+          listBuf.push(`<${type}>`);
+        }
       };
       const closeTopList = () => {
         const popped = stack.pop();
@@ -997,16 +1175,38 @@ const parseMarkdownBlocks = (lines: string[]): string => {
 
       let isFirstItemAtLevel = true;
       while (i < lines.length) {
+        if (!lines[i].trim()) {
+          // Allow blank lines between consecutive list items (loose Markdown lists)
+          let lookahead = i + 1;
+          while (lookahead < lines.length && !lines[lookahead].trim()) {
+            lookahead += 1;
+          }
+          const nextList = lookahead < lines.length ? isListLine(lines[lookahead]) : null;
+          if (nextList && stack.length > 0) {
+            i = lookahead;
+          } else {
+            break;
+          }
+        }
+
         const parsedItem = isListLine(lines[i]);
-        if (!parsedItem) break;
+        if (!parsedItem) {
+          // Indented continuation line inside current list item
+          if (stack.length > 0 && /^[ \t]{2,}\S/.test(lines[i])) {
+            listBuf.push(`<br>${renderInlineMarkdown(lines[i].trim())}`);
+            i += 1;
+            continue;
+          }
+          break;
+        }
 
         if (stack.length === 0) {
-          openList(parsedItem.type, parsedItem.indent);
+          openList(parsedItem.type, parsedItem.indent, parsedItem.start);
           isFirstItemAtLevel = true;
         } else {
           const top = stack[stack.length - 1];
           if (parsedItem.indent > top.indent + 1) {
-            openList(parsedItem.type, parsedItem.indent);
+            openList(parsedItem.type, parsedItem.indent, parsedItem.start);
             isFirstItemAtLevel = true;
           } else {
             while (stack.length > 1 && parsedItem.indent < stack[stack.length - 1].indent - 1) {
@@ -1014,7 +1214,7 @@ const parseMarkdownBlocks = (lines: string[]): string => {
             }
             if (stack[stack.length - 1].type !== parsedItem.type) {
               closeTopList();
-              openList(parsedItem.type, parsedItem.indent);
+              openList(parsedItem.type, parsedItem.indent, parsedItem.start);
               isFirstItemAtLevel = true;
             } else {
               isFirstItemAtLevel = false;
@@ -1071,37 +1271,51 @@ export const markdownToSafeHtml = (markdown: string): string => {
 
 /* ───────────────────────── Clipboard Entry Point & Width Sizing ───────────────────────── */
 
-export const parseClipboardForRichText = (
-  clipboardData: DataTransfer | null | undefined
-): ParsedClipboardTextResult | null => {
-  if (!clipboardData) return null;
+const countNonWhitespaceChars = (text: string): number =>
+  text.replace(/\s+/g, '').length;
 
-  const rawHtml = clipboardData.getData('text/html') ?? '';
-  const rawPlain = (clipboardData.getData('text/plain') ?? '').replace(/\r\n?/g, '\n');
+export const parseClipboardStrings = (
+  rawHtmlInput: string | null | undefined,
+  rawPlainInput: string | null | undefined
+): ParsedClipboardTextResult | null => {
+  const rawHtml = typeof rawHtmlInput === 'string' ? rawHtmlInput : '';
+  const rawPlain = typeof rawPlainInput === 'string' ? rawPlainInput.replace(/\r\n?/g, '\n') : '';
+
+  let sanitizedPlainFromHtml = '';
 
   if (rawHtml.trim()) {
     const sanitized = sanitizeRichHtml(rawHtml, { preserveInlineColor: false });
-    if (sanitized && hasMeaningfulRichFormatting(sanitized)) {
-      const plainText = extractPlainTextFromHtml(sanitized) || rawPlain.trim();
-      if (plainText || /<hr\b/i.test(sanitized)) {
-        return {
-          plainText,
-          richHtml: sanitized,
-          hasRichFormatting: true,
-          hasTableOrCode: /<(table|pre)\b/i.test(sanitized),
-        };
+    if (sanitized) {
+      sanitizedPlainFromHtml = extractPlainTextFromHtml(sanitized);
+      const rawPlainNonWs = countNonWhitespaceChars(rawPlain);
+      const sanitizedNonWs = countNonWhitespaceChars(sanitizedPlainFromHtml);
+      // Safety net: if exotic custom HTML markup caused major content loss relative to text/plain,
+      // prefer converting or inserting rawPlain instead of dropping the user's text.
+      const sufferedMajorLoss = rawPlainNonWs >= 20 && sanitizedNonWs < rawPlainNonWs * 0.65;
+
+      if (!sufferedMajorLoss && hasMeaningfulRichFormatting(sanitized)) {
+        const plainText = sanitizedPlainFromHtml || rawPlain.trim();
+        if (plainText || /<hr\b/i.test(sanitized)) {
+          return {
+            plainText,
+            richHtml: sanitized,
+            hasRichFormatting: true,
+            hasTableOrCode: /<(table|pre)\b/i.test(sanitized),
+          };
+        }
       }
     }
   }
 
-  if (!rawPlain.trim()) {
+  const effectivePlain = rawPlain.trim() ? rawPlain : sanitizedPlainFromHtml;
+  if (!effectivePlain.trim()) {
     return null;
   }
 
-  if (detectMarkdown(rawPlain)) {
-    const converted = markdownToSafeHtml(rawPlain);
+  if (detectMarkdown(effectivePlain)) {
+    const converted = markdownToSafeHtml(effectivePlain);
     if (converted && hasMeaningfulRichFormatting(converted)) {
-      const plainText = extractPlainTextFromHtml(converted) || rawPlain;
+      const plainText = extractPlainTextFromHtml(converted) || effectivePlain;
       return {
         plainText,
         richHtml: converted,
@@ -1112,11 +1326,20 @@ export const parseClipboardForRichText = (
   }
 
   return {
-    plainText: rawPlain,
+    plainText: effectivePlain,
     richHtml: undefined,
     hasRichFormatting: false,
     hasTableOrCode: false,
   };
+};
+
+export const parseClipboardForRichText = (
+  clipboardData: DataTransfer | null | undefined
+): ParsedClipboardTextResult | null => {
+  if (!clipboardData) return null;
+  const rawHtml = clipboardData.getData('text/html') ?? '';
+  const rawPlain = clipboardData.getData('text/plain') ?? '';
+  return parseClipboardStrings(rawHtml, rawPlain);
 };
 
 export const computePastedTextBlockWidth = (

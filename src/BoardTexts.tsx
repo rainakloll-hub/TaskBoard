@@ -23,6 +23,7 @@ import {
   InlineFormatState,
   insertPastedContentAtSelection,
   placeCaretAtEnd,
+  readAsyncClipboardPayload,
   readEditorContent,
   readInlineFormatState,
 } from './richTextEditor';
@@ -30,6 +31,7 @@ import {
   extractPlainTextFromHtml,
   hasMeaningfulRichFormatting,
   parseClipboardForRichText,
+  parseClipboardStrings,
   plainTextToEditableHtml,
   sanitizeRichHtml,
 } from './richTextPaste';
@@ -660,6 +662,17 @@ const BoardTextTile: React.FC<BoardTextTileProps> = React.memo(
     const itemRef = useRef(item);
     itemRef.current = item;
     const linkDownPosRef = useRef<{ x: number; y: number } | null>(null);
+    const lastEditorPasteAtRef = useRef(0);
+    const pendingPasteTimerRef = useRef<number | null>(null);
+
+    useEffect(() => {
+      return () => {
+        if (pendingPasteTimerRef.current !== null) {
+          window.clearTimeout(pendingPasteTimerRef.current);
+          pendingPasteTimerRef.current = null;
+        }
+      };
+    }, []);
 
     const safeViewHtml = useMemo(
       () =>
@@ -886,6 +899,11 @@ const BoardTextTile: React.FC<BoardTextTileProps> = React.memo(
                 syncFromEditorDom();
               }}
               onPaste={(e) => {
+                lastEditorPasteAtRef.current = performance.now();
+                if (pendingPasteTimerRef.current !== null) {
+                  window.clearTimeout(pendingPasteTimerRef.current);
+                  pendingPasteTimerRef.current = null;
+                }
                 e.preventDefault();
                 e.stopPropagation();
                 const editor = editorRef.current;
@@ -922,6 +940,33 @@ const BoardTextTile: React.FC<BoardTextTileProps> = React.memo(
                   e.stopPropagation();
                   const snap = syncFromEditorDom();
                   onCommitContent(itemRef.current.id, snap.content, true, snap.richHtml);
+                } else if (
+                  (e.ctrlKey || e.metaKey) &&
+                  !e.altKey &&
+                  !e.shiftKey &&
+                  (e.code === 'KeyV' || e.key.toLowerCase() === 'v')
+                ) {
+                  const triggerAt = performance.now();
+                  if (pendingPasteTimerRef.current !== null) {
+                    window.clearTimeout(pendingPasteTimerRef.current);
+                  }
+                  pendingPasteTimerRef.current = window.setTimeout(() => {
+                    pendingPasteTimerRef.current = null;
+                    if (lastEditorPasteAtRef.current >= triggerAt) return;
+                    void readAsyncClipboardPayload().then((payload) => {
+                      if (!payload || lastEditorPasteAtRef.current >= triggerAt) return;
+                      const editor = editorRef.current;
+                      if (!editor || !editor.isConnected) return;
+                      const parsed = parseClipboardStrings(payload.html, payload.plain);
+                      if (!parsed) return;
+                      const snap = insertPastedContentAtSelection(editor, parsed);
+                      draftRef.current = snap;
+                      const nextEmpty = snap.content.trim().length === 0 && !snap.richHtml;
+                      setIsDraftEmpty((prev) => (prev === nextEmpty ? prev : nextEmpty));
+                      onDraftChange(itemRef.current.id, snap.content, snap.richHtml);
+                      onInlineFormatStateChange?.(readInlineFormatState(editor));
+                    });
+                  }, 55);
                 }
               }}
               onKeyUp={() => {

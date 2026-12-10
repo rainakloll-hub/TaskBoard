@@ -144,13 +144,18 @@ import {
 } from './boardClipboard';
 import {
   applyInlineFormatToActiveEditor,
+  getActiveEditorElement,
   InlineFormatState,
+  insertPastedContentAtSelection,
   isInlineApplicablePatch,
+  readAsyncClipboardPayload,
+  readInlineFormatState,
 } from './richTextEditor';
 import {
   computePastedTextBlockWidth,
   ParsedClipboardTextResult,
   parseClipboardForRichText,
+  parseClipboardStrings,
 } from './richTextPaste';
 
 export type { Board, BoardData, ImageItem, Project, StrokeItem, TextItem };
@@ -304,6 +309,7 @@ export default function App() {
   const finalizeActiveTextRef = useRef<() => void>(() => {});
   const boardClipboardRef = useRef<BoardClipboardPayload | null>(null);
   const pendingCopyTokenRef = useRef<string | null>(null);
+  const lastNativePasteAtRef = useRef<number>(0);
 
   const activeProject = useMemo(
     () =>
@@ -2529,10 +2535,12 @@ export default function App() {
       'hidden',
     ]);
 
-    const isEditableTarget = (target: EventTarget | null) => {
+    let pendingPasteFallbackTimer: number | null = null;
+
+    const isTextEditableTarget = (target: EventTarget | null) => {
       const el = target as HTMLElement | null;
       if (!el) return false;
-      if (el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable) {
+      if (el.tagName === 'TEXTAREA' || el.isContentEditable) {
         return true;
       }
       if (el.tagName === 'INPUT') {
@@ -2540,6 +2548,13 @@ export default function App() {
         return !nonTextInputTypes.has(inputType);
       }
       return false;
+    };
+
+    const isEditableTarget = (target: EventTarget | null) => {
+      const el = target as HTMLElement | null;
+      if (!el) return false;
+      if (el.tagName === 'SELECT') return true;
+      return isTextEditableTarget(el);
     };
 
     const isModalOpen = () =>
@@ -2554,12 +2569,83 @@ export default function App() {
       return Boolean(sel && !sel.isCollapsed && sel.toString().length > 0);
     };
 
+    const pasteParsedTextIntoActiveEditor = (parsed: ParsedClipboardTextResult): boolean => {
+      const activeEditingId = editingTextIdRef.current;
+      if (!activeEditingId) return false;
+      const editor = getActiveEditorElement(activeEditingId);
+      if (!editor) return false;
+      const snap = insertPastedContentAtSelection(editor, parsed);
+      handleTextDraftChange(activeEditingId, snap.content, snap.richHtml);
+      setInlineFormatState(readInlineFormatState(editor));
+      return true;
+    };
+
+    const scheduleAsyncPasteFallback = () => {
+      const triggerAt = performance.now();
+      if (pendingPasteFallbackTimer !== null) {
+        window.clearTimeout(pendingPasteFallbackTimer);
+      }
+      pendingPasteFallbackTimer = window.setTimeout(() => {
+        pendingPasteFallbackTimer = null;
+        if (lastNativePasteAtRef.current >= triggerAt) return;
+        if (isModalOpen()) return;
+
+        void readAsyncClipboardPayload().then((payload) => {
+          if (!payload || lastNativePasteAtRef.current >= triggerAt || isModalOpen()) return;
+
+          if (editingTextIdRef.current !== null) {
+            const parsed = parseClipboardStrings(payload.html, payload.plain);
+            if (parsed) {
+              pasteParsedTextIntoActiveEditor(parsed);
+            }
+            return;
+          }
+
+          const currentBoardClipboard = boardClipboardRef.current;
+          if (payload.imageFiles.length > 0) {
+            boardClipboardRef.current = null;
+            void handleInsertImageFiles(payload.imageFiles);
+            return;
+          }
+
+          const parsedText = parseClipboardStrings(payload.html, payload.plain);
+          if (parsedText) {
+            const isFallbackOfBoardClipboard =
+              Boolean(currentBoardClipboard) &&
+              parsedText.plainText === getBoardClipboardPlainTextFallback(currentBoardClipboard!);
+            if (activeToolRef.current === 'cursor' && isFallbackOfBoardClipboard) {
+              handlePasteBoardClipboard();
+              return;
+            }
+            boardClipboardRef.current = null;
+            handlePasteExternalTextToBoard(parsedText);
+            return;
+          }
+
+          if (activeToolRef.current === 'cursor' && currentBoardClipboard) {
+            handlePasteBoardClipboard();
+          }
+        });
+      }, 55);
+    };
+
     const handleKeyDown = (event: KeyboardEvent) => {
       if ((event.ctrlKey || event.metaKey) && !event.altKey) {
         const keyLower = event.key.toLowerCase();
         if (event.code === 'KeyS' || keyLower === 's') {
           event.preventDefault();
           void handleManualSaveProject();
+          return;
+        }
+        // Ctrl+V / Cmd+V (including Russian layout Ctrl+М via event.code === 'KeyV'):
+        // Allow native 'paste' event to run first; fall back to Electron / Web Clipboard API if it doesn't fire.
+        if (
+          !event.shiftKey &&
+          (event.code === 'KeyV' || keyLower === 'v') &&
+          !isModalOpen() &&
+          !isTextEditableTarget(event.target)
+        ) {
+          scheduleAsyncPasteFallback();
           return;
         }
       }
@@ -2752,8 +2838,26 @@ export default function App() {
     };
 
     const handlePaste = (event: ClipboardEvent) => {
+      lastNativePasteAtRef.current = performance.now();
+      if (pendingPasteFallbackTimer !== null) {
+        window.clearTimeout(pendingPasteFallbackTimer);
+        pendingPasteFallbackTimer = null;
+      }
+
       if (isModalOpen()) return;
-      if (isEditableTarget(event.target) || editingTextIdRef.current !== null) return;
+      if (isTextEditableTarget(event.target)) return;
+
+      // If a text block is actively being edited but focus moved to the formatting toolbar,
+      // route paste directly into that text editor instead of ignoring it.
+      if (editingTextIdRef.current !== null) {
+        const targetEl = event.target as HTMLElement | null;
+        if (targetEl?.closest('[data-board-text-editor="true"]')) return;
+        const parsed = parseClipboardForRichText(event.clipboardData);
+        if (parsed && pasteParsedTextIntoActiveEditor(parsed)) {
+          event.preventDefault();
+        }
+        return;
+      }
 
       const clipboardMarker = event.clipboardData?.getData(BOARD_CLIPBOARD_MIME) ?? '';
       const currentBoardClipboard = boardClipboardRef.current;
@@ -2813,6 +2917,10 @@ export default function App() {
     window.addEventListener('dragover', preventWindowFileDrop);
     window.addEventListener('drop', preventWindowFileDrop);
     return () => {
+      if (pendingPasteFallbackTimer !== null) {
+        window.clearTimeout(pendingPasteFallbackTimer);
+        pendingPasteFallbackTimer = null;
+      }
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('copy', handleCopy);
       window.removeEventListener('paste', handlePaste);
@@ -2838,6 +2946,7 @@ export default function App() {
     handleSelectText,
     handleSetMultiSelection,
     handleStartEditText,
+    handleTextDraftChange,
     handleUndo,
     handleUngroupSelected,
     projectToDelete,

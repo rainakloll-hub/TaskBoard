@@ -18,6 +18,7 @@ contextBridge.exposeInMainWorld('listDesktop', {
   saveGoogleSession: (payload) => ipcRenderer.invoke('list:google-session-save', payload),
   clearGoogleSession: () => ipcRenderer.invoke('list:google-session-clear'),
   getAppVersion: () => ipcRenderer.invoke('list:get-app-version'),
+  readClipboard: () => ipcRenderer.invoke('list:read-clipboard'),
   getUpdateState: () => ipcRenderer.invoke('list:updater-get-state'),
   checkForUpdates: () => ipcRenderer.invoke('list:updater-check'),
   installUpdate: () => ipcRenderer.invoke('list:updater-install'),

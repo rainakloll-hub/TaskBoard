@@ -131,6 +131,12 @@ export interface ListDesktopBridge {
   ) => Promise<DesktopGoogleSessionSaveResult>;
   clearGoogleSession?: () => Promise<DesktopGoogleSessionClearResult>;
   getAppVersion?: () => Promise<DesktopVersionResult>;
+  readClipboard?: () => Promise<{
+    ok: boolean;
+    text?: string;
+    html?: string;
+    imagePngBase64?: string;
+  }>;
   getUpdateState?: () => Promise<DesktopUpdateActionResult>;
   checkForUpdates?: () => Promise<DesktopUpdateActionResult>;
   installUpdate?: () => Promise<{ ok: boolean; error?: string }>;

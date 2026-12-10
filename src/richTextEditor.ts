@@ -364,3 +364,98 @@ export const applyInlineFormatToActiveEditor = (
     inlineState,
   };
 };
+
+/* ───────────────────────── Async Clipboard Fallback (Electron & Browser) ───────────────────────── */
+
+export interface AsyncClipboardPayload {
+  html: string;
+  plain: string;
+  imageFiles: File[];
+}
+
+const base64PngToFile = (base64: string): File | null => {
+  if (!base64) return null;
+  try {
+    const binary = atob(base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return new File([bytes], `clipboard-${Date.now()}.png`, { type: 'image/png' });
+  } catch {
+    return null;
+  }
+};
+
+export const readAsyncClipboardPayload = async (): Promise<AsyncClipboardPayload | null> => {
+  // 1. Electron desktop bridge (instant, no browser permission prompts, works on any keyboard layout)
+  const desktopBridge = typeof window !== 'undefined' ? window.listDesktop : undefined;
+  if (desktopBridge?.isElectron && typeof desktopBridge.readClipboard === 'function') {
+    try {
+      const res = await desktopBridge.readClipboard();
+      if (res && res.ok) {
+        const imageFiles: File[] = [];
+        if (res.imagePngBase64) {
+          const imgFile = base64PngToFile(res.imagePngBase64);
+          if (imgFile) imageFiles.push(imgFile);
+        }
+        return {
+          html: typeof res.html === 'string' ? res.html : '',
+          plain: typeof res.text === 'string' ? res.text : '',
+          imageFiles,
+        };
+      }
+    } catch {
+      // Fall through to web Clipboard API
+    }
+  }
+
+  if (typeof navigator === 'undefined' || !navigator.clipboard) {
+    return null;
+  }
+
+  // 2. Standard Async Clipboard API (reads text/html, text/plain, and image/*)
+  if (typeof navigator.clipboard.read === 'function') {
+    try {
+      const items = await navigator.clipboard.read();
+      let html = '';
+      let plain = '';
+      const imageFiles: File[] = [];
+      for (const item of items) {
+        for (const type of item.types) {
+          if (type === 'text/html' && !html) {
+            const blob = await item.getType(type);
+            html = await blob.text();
+          } else if (type === 'text/plain' && !plain) {
+            const blob = await item.getType(type);
+            plain = await blob.text();
+          } else if (type.startsWith('image/')) {
+            const blob = await item.getType(type);
+            const ext = type.split('/')[1]?.replace(/[^a-z0-9]/gi, '') || 'png';
+            imageFiles.push(new File([blob], `clipboard-${Date.now()}.${ext}`, { type }));
+          }
+        }
+      }
+      if (html || plain || imageFiles.length > 0) {
+        return { html, plain, imageFiles };
+      }
+    } catch {
+      // Fall through to readText()
+    }
+  }
+
+  // 3. Fallback to readText() (Markdown detection still restores rich formatting!)
+  if (typeof navigator.clipboard.readText === 'function') {
+    try {
+      const plain = await navigator.clipboard.readText();
+      if (plain) {
+        return { html: '', plain, imageFiles: [] };
+      }
+    } catch {
+      return null;
+    }
+  }
+
+  return null;
+};
+
